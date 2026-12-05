@@ -86,7 +86,10 @@ static void test_nested_preorder(void)
     for (size_t i = 0; i < 8; ++i) {
         TEST_ASSERT_EQUAL_UINT32(ends[i], tree->nodes[i].subtree_end);
         TEST_ASSERT_EQUAL_INT(types[i], tree->nodes[i].type);
-        TEST_ASSERT_TRUE(tree->nodes[i].state_offset == BREEZE_INVALID_STATE_OFFSET);
+        const bool stateless = types[i] == BREEZE_NODE_CONDITION ||
+                               types[i] == BREEZE_NODE_INVERTER;
+        TEST_ASSERT_TRUE((tree->nodes[i].state_offset ==
+                          BREEZE_INVALID_STATE_OFFSET) == stateless);
     }
     TEST_ASSERT_EQUAL_INT(BREEZE_COMPOSITE_MEMORY, tree->nodes[1].data.composite.policy);
     TEST_ASSERT_EQUAL_INT(BREEZE_PARALLEL_ANY, tree->nodes[4].data.parallel.policy);

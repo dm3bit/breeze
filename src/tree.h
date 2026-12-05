@@ -36,6 +36,7 @@ typedef struct {
 
 typedef struct {
     breeze_parallel_policy_t policy;
+    uint32_t child_count;
 } breeze_parallel_definition_t;
 
 typedef struct {
@@ -53,6 +54,8 @@ typedef struct {
 struct breeze_tree {
     breeze_node_t* nodes;
     size_t node_count;
+    size_t instance_memory_size;
+    size_t instance_memory_alignment;
 };
 
 breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);

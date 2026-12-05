@@ -16,6 +16,7 @@ extern "C" {
 
 typedef struct breeze_builder breeze_builder_t;
 typedef struct breeze_tree breeze_tree_t;
+typedef struct breeze_instance breeze_instance_t;
 
 typedef enum {
     BREEZE_SUCCESS = 0,
@@ -87,6 +88,17 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
 
 void breeze_tree_destroy(breeze_tree_t* tree);
 size_t breeze_tree_get_node_count(const breeze_tree_t* tree);
+/* State region including internal padding, excluding instance header. */
+size_t breeze_tree_get_instance_memory_size(const breeze_tree_t* tree);
+
+/* The finalized tree and optional context are borrowed and must remain valid
+ * until destruction. Returns NULL on invalid tree, size overflow or allocation
+ * failure. Custom action state is uninitialized until the application writes it. */
+breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* context);
+/* BT4.1: instances are inactive; active-action cleanup is added with runtime. */
+void breeze_instance_destroy(breeze_instance_t* instance);
+const breeze_tree_t* breeze_instance_get_tree(const breeze_instance_t* instance);
+void* breeze_instance_get_context(const breeze_instance_t* instance);
 
 #ifdef __cplusplus
 }

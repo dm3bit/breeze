@@ -412,7 +412,7 @@ static void test_tree_owns_node_copy(void)
     breeze_tree_destroy(tree);
 }
 
-static void test_tree_initializes_state_offsets(void)
+static void test_tree_assigns_state_offsets(void)
 {
     breeze_node_t nodes[] = { make_sequence(2), make_action(2) };
     breeze_tree_t* tree = NULL;
@@ -420,8 +420,8 @@ static void test_tree_initializes_state_offsets(void)
     TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_create(nodes, 2, &tree));
     TEST_ASSERT_NOT_NULL(tree);
 
-    TEST_ASSERT_TRUE(tree->nodes[0].state_offset == BREEZE_INVALID_STATE_OFFSET);
-    TEST_ASSERT_TRUE(tree->nodes[1].state_offset == BREEZE_INVALID_STATE_OFFSET);
+    TEST_ASSERT_TRUE(tree->nodes[0].state_offset == 0);
+    TEST_ASSERT_TRUE(tree->nodes[1].state_offset != BREEZE_INVALID_STATE_OFFSET);
     TEST_ASSERT_TRUE(tree->nodes[1].data.action.user_state_offset ==
                      BREEZE_INVALID_STATE_OFFSET);
 
@@ -486,7 +486,7 @@ int main(void)
     RUN_TEST(test_depth_limit_exceeded);
     RUN_TEST(test_tree_creation);
     RUN_TEST(test_tree_owns_node_copy);
-    RUN_TEST(test_tree_initializes_state_offsets);
+    RUN_TEST(test_tree_assigns_state_offsets);
     RUN_TEST(test_invalid_tree_creation);
     RUN_TEST(test_creation_with_null_result);
     RUN_TEST(test_destroy_null_tree);

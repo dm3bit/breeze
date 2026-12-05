@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "tree.h"
+#include "state.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -158,6 +159,110 @@ breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_coun
     return validate_subtree(nodes, 0, end, 1);
 }
 
+/* Reserve a nonempty aligned region without overflowing size_t or using
+ * the invalid-offset sentinel. The input alignment has been validated. */
+static bool reserve_state(
+    size_t* cursor,
+    size_t* max_alignment,
+    size_t size,
+    size_t alignment,
+    size_t* offset
+)
+{
+    const size_t remainder = *cursor % alignment;
+    const size_t padding = remainder ? alignment - remainder : 0;
+
+    if (padding > SIZE_MAX - *cursor) {
+        return false;
+    }
+
+    const size_t start = *cursor + padding;
+    if (size >= SIZE_MAX - start) {
+        return false;
+    }
+
+    *offset = start;
+    *cursor = start + size;
+    if (alignment > *max_alignment) {
+        *max_alignment = alignment;
+    }
+
+    return true;
+}
+
+/* Called only after structural and descriptor validation. */
+static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
+{
+    size_t cursor = 0;
+    size_t alignment = 1;
+
+    for (size_t i = 0; i < tree->node_count; ++i) {
+        breeze_node_t* node = &tree->nodes[i];
+        node->state_offset = BREEZE_INVALID_STATE_OFFSET;
+
+        switch (node->type) {
+            case BREEZE_NODE_ACTION: {
+                breeze_action_definition_t* action = &node->data.action;
+                action->user_state_offset = BREEZE_INVALID_STATE_OFFSET;
+
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_action_state_t),
+                        _Alignof(breeze_action_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+
+                if (action->desc.state_size != 0 &&
+                    !reserve_state(&cursor, &alignment,
+                        action->desc.state_size, action->desc.state_alignment,
+                        &action->user_state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+            }
+
+            case BREEZE_NODE_SEQUENCE:
+            case BREEZE_NODE_SELECTOR:
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_composite_state_t),
+                        _Alignof(breeze_composite_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+
+            case BREEZE_NODE_PARALLEL: {
+                uint32_t count = 0;
+                for (size_t child = i + 1; child < node->subtree_end;
+                     child = tree->nodes[child].subtree_end) {
+                    ++count;
+                }
+                node->data.parallel.child_count = count;
+
+                const size_t entry_size = sizeof(breeze_parallel_child_state_t);
+                if ((size_t)count > SIZE_MAX / entry_size) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                if (!reserve_state(&cursor, &alignment,
+                        (size_t)count * entry_size,
+                        _Alignof(breeze_parallel_child_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+            }
+
+            case BREEZE_NODE_CONDITION:
+            case BREEZE_NODE_INVERTER:
+                break;
+
+            default:
+                return BREEZE_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    tree->instance_memory_size = cursor;
+    tree->instance_memory_alignment = alignment;
+    return BREEZE_ERROR_NONE;
+}
+
 breeze_error_t breeze_tree_create(
     const breeze_node_t* nodes,
     size_t node_count,
@@ -191,12 +296,10 @@ breeze_error_t breeze_tree_create(
     memcpy(tree->nodes, nodes, nodes_size);
     tree->node_count = node_count;
 
-    for (size_t i = 0; i < node_count; ++i) {
-        breeze_node_t* node = &tree->nodes[i];
-        node->state_offset = BREEZE_INVALID_STATE_OFFSET;
-        if (node->type == BREEZE_NODE_ACTION) {
-            node->data.action.user_state_offset = BREEZE_INVALID_STATE_OFFSET;
-        }
+    const breeze_error_t layout_error = calculate_state_layout(tree);
+    if (layout_error != BREEZE_ERROR_NONE) {
+        breeze_tree_destroy(tree);
+        return layout_error;
     }
 
     *result = tree;
@@ -215,4 +318,9 @@ void breeze_tree_destroy(breeze_tree_t* tree)
 size_t breeze_tree_get_node_count(const breeze_tree_t* tree)
 {
     return tree ? tree->node_count : 0;
+}
+
+size_t breeze_tree_get_instance_memory_size(const breeze_tree_t* tree)
+{
+    return tree ? tree->instance_memory_size : 0;
 }
