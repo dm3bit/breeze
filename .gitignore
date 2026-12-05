@@ -1,0 +1,70 @@
+# Build directories
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
+CMakeUserPresets.json
+compile_commands.json
+Testing/
+install_manifest.txt
+_deps/
+
+# Compiled objects and libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+
+# Benchmark results
+/benchmark-results/
+
+# Profiling and coverage
+*.profraw
+*.profdata
+*.gcno
+*.gcda
+*.gcov
+gmon.out
+perf.data
+perf.data.*
+callgrind.out.*
+cachegrind.out.*
+massif.out.*
+/coverage/
+
+# Crash dumps
+core
+core.[0-9]*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# IDE and editor files
+.idea/
+.vscode/
+.vs/
+.cache/
+*.swp
+*.swo
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
