@@ -19,4 +19,7 @@ function(breeze_add_test target)
 endfunction()
 
 breeze_add_test(test_breeze test_breeze.c)
+breeze_add_test(test_builder test_builder.c)
+breeze_add_test(test_instance test_instance.c)
+breeze_add_test(test_state_layout test_state_layout.c)
 breeze_add_test(test_tree test_tree.c)
