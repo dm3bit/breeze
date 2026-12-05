@@ -10,18 +10,13 @@ add_subdirectory(
     EXCLUDE_FROM_ALL
 )
 
-add_executable(test_breeze
-    test_breeze.c
-)
+function(breeze_add_test target)
+    add_executable(${target} ${ARGN})
+    target_link_libraries(${target} PRIVATE breeze::breeze unity)
+    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    breeze_configure_target(${target})
+    add_test(NAME ${target} COMMAND ${target})
+endfunction()
 
-target_link_libraries(test_breeze PRIVATE
-    breeze::breeze
-    unity
-)
-
-breeze_configure_target(test_breeze)
-
-add_test(
-    NAME test_breeze
-    COMMAND test_breeze
-)
+breeze_add_test(test_breeze test_breeze.c)
+breeze_add_test(test_tree test_tree.c)

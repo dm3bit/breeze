@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: MIT
 #ifndef BREEZE_H
 #define BREEZE_H
+
+#include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -8,10 +12,81 @@ extern "C" {
 #define BREEZE_VERSION_MAJOR 0
 #define BREEZE_VERSION_MINOR 1
 #define BREEZE_VERSION_PATCH 0
-
 #define BREEZE_VERSION_STRING "0.1.0"
 
+typedef struct breeze_builder breeze_builder_t;
+typedef struct breeze_tree breeze_tree_t;
+
+typedef enum {
+    BREEZE_SUCCESS = 0,
+    BREEZE_FAILURE,
+    BREEZE_RUNNING,
+} breeze_status_t;
+
+typedef enum {
+    BREEZE_COMPOSITE_REACTIVE = 0,
+    BREEZE_COMPOSITE_MEMORY,
+} breeze_composite_policy_t;
+
+typedef enum {
+    BREEZE_PARALLEL_ALL = 0,
+    BREEZE_PARALLEL_ANY,
+} breeze_parallel_policy_t;
+
+typedef enum {
+    BREEZE_EXIT_SUCCESS = 0,
+    BREEZE_EXIT_FAILURE,
+    BREEZE_EXIT_ABORTED,
+} breeze_exit_reason_t;
+
+typedef enum {
+    BREEZE_ERROR_NONE = 0,
+    BREEZE_ERROR_INVALID_ARGUMENT,
+    BREEZE_ERROR_OUT_OF_MEMORY,
+    BREEZE_ERROR_OVERFLOW,
+    BREEZE_ERROR_INVALID_STRUCTURE,
+    BREEZE_ERROR_DEPTH_LIMIT,
+    BREEZE_ERROR_UNSUPPORTED_ALIGNMENT,
+} breeze_error_t;
+
+typedef bool (*breeze_condition_fn)(void* context, const void* parameters);
+typedef void (*breeze_action_enter_fn)(void* context, const void* parameters, void* state);
+typedef breeze_status_t (*breeze_action_tick_fn)(void* context, const void* parameters, void* state);
+typedef void (*breeze_action_exit_fn)(
+    void* context,
+    const void* parameters,
+    void* state,
+    breeze_exit_reason_t reason
+);
+
+typedef struct {
+    breeze_action_enter_fn enter;
+    breeze_action_tick_fn tick;
+    breeze_action_exit_fn exit;
+    const void* parameters;
+    size_t state_size;
+    size_t state_alignment;
+} breeze_action_desc_t;
+
 const char* breeze_version(void);
+const char* breeze_error_string(breeze_error_t error);
+/* Builder errors are sticky until reset. Descriptors are copied;
+ * parameter objects remain borrowed. Build does not consume the builder. */
+breeze_builder_t* breeze_builder_create(void);
+void breeze_builder_destroy(breeze_builder_t* builder);
+void breeze_builder_reset(breeze_builder_t* builder);
+breeze_error_t breeze_builder_get_error(const breeze_builder_t* builder);
+bool breeze_builder_action(breeze_builder_t* builder, const breeze_action_desc_t* desc);
+bool breeze_builder_condition(breeze_builder_t* builder, breeze_condition_fn callback, const void* parameters);
+bool breeze_builder_sequence(breeze_builder_t* builder, breeze_composite_policy_t policy);
+bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_t policy);
+bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy);
+bool breeze_builder_inverter(breeze_builder_t* builder);
+bool breeze_builder_end(breeze_builder_t* builder);
+breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
+
+void breeze_tree_destroy(breeze_tree_t* tree);
+size_t breeze_tree_get_node_count(const breeze_tree_t* tree);
 
 #ifdef __cplusplus
 }
