@@ -23,6 +23,12 @@ const char* breeze_error_string(breeze_error_t error)
             return "Tree depth limit exceeded";
         case BREEZE_ERROR_UNSUPPORTED_ALIGNMENT:
             return "Unsupported memory alignment";
+        case BREEZE_ERROR_UNSUPPORTED_NODE:
+            return "Unsupported node type";
+        case BREEZE_ERROR_INVALID_STATUS:
+            return "Invalid callback status";
+        case BREEZE_ERROR_BUSY:
+            return "Instance is busy";
         default:
             return "Unknown error";
     }

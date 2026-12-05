@@ -77,6 +77,7 @@ breeze_instance_t* breeze_instance_create(
         .tree = tree,
         .context = context,
         .memory = tree->instance_memory_size ? allocation + offset : NULL,
+        .busy = false,
     };
 
     initialize_state(instance);
@@ -86,7 +87,11 @@ breeze_instance_t* breeze_instance_create(
 
 void breeze_instance_destroy(breeze_instance_t* instance)
 {
-    /* All instances are inactive until the runtime is introduced. */
+    if (!instance || instance->busy) {
+        return;
+    }
+
+    (void)breeze_instance_abort(instance);
     free(instance);
 }
 

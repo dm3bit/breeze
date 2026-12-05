@@ -48,6 +48,9 @@ typedef enum {
     BREEZE_ERROR_INVALID_STRUCTURE,
     BREEZE_ERROR_DEPTH_LIMIT,
     BREEZE_ERROR_UNSUPPORTED_ALIGNMENT,
+    BREEZE_ERROR_UNSUPPORTED_NODE,
+    BREEZE_ERROR_INVALID_STATUS,
+    BREEZE_ERROR_BUSY,
 } breeze_error_t;
 
 typedef bool (*breeze_condition_fn)(void* context, const void* parameters);
@@ -95,8 +98,19 @@ size_t breeze_tree_get_instance_memory_size(const breeze_tree_t* tree);
  * until destruction. Returns NULL on invalid tree, size overflow or allocation
  * failure. Custom action state is uninitialized until the application writes it. */
 breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* context);
-/* BT4.1: instances are inactive; active-action cleanup is added with runtime. */
+/* Aborts active actions before freeing storage. NULL is harmless.
+ * A call from a callback on the same busy instance is ignored. */
 void breeze_instance_destroy(breeze_instance_t* instance);
+/* Evaluates from the root. On error, *status is unchanged.
+ * Invalid callback status aborts active actions and resets execution progress.
+ * BT4.2 supports Action, Condition and Inverter only; composite execution
+ * reports BREEZE_ERROR_UNSUPPORTED_NODE. Same-instance reentry is rejected.
+ * Callbacks must return normally; concurrent access to one instance requires
+ * external synchronization. */
+breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status);
+/* Synchronously aborts active actions and resets execution progress.
+ * NULL is invalid; an inactive instance may be aborted repeatedly. */
+breeze_error_t breeze_instance_abort(breeze_instance_t* instance);
 const breeze_tree_t* breeze_instance_get_tree(const breeze_instance_t* instance);
 void* breeze_instance_get_context(const breeze_instance_t* instance);
 

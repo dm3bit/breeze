@@ -8,6 +8,7 @@ struct breeze_instance {
     const breeze_tree_t* tree;
     void* context;
     unsigned char* memory;
+    bool busy;
 };
 
 /* Offsets originate from the validated, finalized definition. */

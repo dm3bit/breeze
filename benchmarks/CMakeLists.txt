@@ -38,3 +38,21 @@ if(BREEZE_ENABLE_LTO)
         PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE
     )
 endif()
+
+add_executable(bench_runtime
+    bench_runtime.c
+)
+
+target_link_libraries(bench_runtime PRIVATE
+    breeze::breeze
+    breeze_ubench
+)
+
+breeze_configure_target(bench_runtime)
+
+if(BREEZE_ENABLE_LTO)
+    set_property(
+        TARGET bench_runtime
+        PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE
+    )
+endif()
