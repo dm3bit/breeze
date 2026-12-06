@@ -67,6 +67,69 @@ breeze_error_t breeze_tree_inspect_node(
     breeze_node_info_t* info
 );
 
+/* Local interpreter state, not a historical evaluation result. */
+typedef enum {
+    BREEZE_INSPECT_STATE_NONE,
+    BREEZE_INSPECT_STATE_ACTION,
+    BREEZE_INSPECT_STATE_COMPOSITE,
+    BREEZE_INSPECT_STATE_PARALLEL,
+    BREEZE_INSPECT_STATE_REPETITION,
+    BREEZE_INSPECT_STATE_TIMEOUT,
+    BREEZE_INSPECT_STATE_TIMEOUT_TIME,
+    BREEZE_INSPECT_STATE_COOLDOWN,
+    BREEZE_INSPECT_STATE_COOLDOWN_TIME,
+} breeze_inspect_state_kind_t;
+
+typedef enum {
+    BREEZE_INSPECT_CHILD_PENDING,
+    BREEZE_INSPECT_CHILD_RUNNING,
+    BREEZE_INSPECT_CHILD_SUCCESS,
+    BREEZE_INSPECT_CHILD_FAILURE,
+} breeze_inspect_child_state_t;
+
+typedef struct {
+    breeze_inspect_state_kind_t kind;
+    union {
+        bool action_active;
+        size_t running_child; /* Preorder index; SIZE_MAX means no cursor. */
+        size_t parallel_child_count;
+        size_t completed; /* Finite Repeat/Retry progress. */
+        size_t evaluated; /* Timeout progress. */
+        struct {
+            bool active;
+            double started;
+            double previous;
+        } timeout_time;
+        size_t remaining; /* Cooldown: future blocked visits. */
+        struct {
+            bool running;
+            bool cooling;
+            double started; /* Meaningful only when cooling. */
+            double previous; /* Meaningful when running or cooling. */
+        } cooldown_time;
+    } state;
+} breeze_node_state_info_t;
+
+/* Inspect a quiescent instance. No callbacks, allocation or mutation.
+ * Timed state reflects the last observed sample, not the current clock.
+ * Returns BUSY during tick/abort callbacks. Caller synchronizes concurrent
+ * access and lifetime. Output is unchanged on error. O(1). */
+breeze_error_t breeze_instance_inspect_node(
+    const breeze_instance_t* instance,
+    size_t index,
+    breeze_node_state_info_t* info
+);
+
+/* Cached Parallel state, by zero-based direct-child ordinal (not preorder
+ * index). PENDING means no cached result in the current activation.
+ * Terminal Parallel completion resets the cache. Same rules as above. */
+breeze_error_t breeze_instance_inspect_parallel_child(
+    const breeze_instance_t* instance,
+    size_t index,
+    size_t ordinal,
+    breeze_inspect_child_state_t* state
+);
+
 #ifdef __cplusplus
 }
 #endif
