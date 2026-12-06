@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Linux test-only allocator interposition; no production hooks required. */
 #include "breeze.h"
+#include "breeze_allocator.h"
 #include "breeze_inspect.h"
 #include "unity.h"
 
@@ -313,9 +314,39 @@ static void test_composition_finalization_failures(void)
     breeze_tree_destroy(source);
 }
 
+static void test_default_allocator_failure(void)
+{
+    const breeze_allocator_t allocator = breeze_allocator_default();
+    remaining = 0;
+    attempts = 0;
+    armed = true;
+    void* failed = allocator.allocate(allocator.context, 32);
+    armed = false;
+    TEST_ASSERT_NULL(failed);
+    TEST_ASSERT_EQUAL_UINT(1, attempts);
+
+    unsigned char* data = allocator.allocate(allocator.context, 32);
+    TEST_ASSERT_NOT_NULL(data);
+    for (size_t i = 0; i < 32; ++i) {
+        data[i] = (unsigned char)i;
+    }
+    remaining = 0;
+    attempts = 0;
+    armed = true;
+    failed = allocator.reallocate(allocator.context, data, 32, 64);
+    armed = false;
+    TEST_ASSERT_NULL(failed);
+    TEST_ASSERT_EQUAL_UINT(1, attempts);
+    for (size_t i = 0; i < 32; ++i) {
+        TEST_ASSERT_EQUAL_UINT8((unsigned char)i, data[i]);
+    }
+    allocator.deallocate(allocator.context, data, 32);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_default_allocator_failure);
     RUN_TEST(test_append_allocation_failures);
     RUN_TEST(test_build_allocation_failures);
     RUN_TEST(test_metadata_allocation_failures);

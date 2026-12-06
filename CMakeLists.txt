@@ -42,6 +42,7 @@ endfunction()
 # Production library.
 add_library(breeze STATIC
     src/breeze.c
+    src/allocator.c
     src/tree.c
     src/builder.c
     src/instance.c

@@ -60,3 +60,5 @@ breeze_add_test(test_visualize test_visualize.c)
 breeze_add_test(test_trace_order test_trace_order.c)
 breeze_add_test(test_compose test_compose.c)
 breeze_add_test(test_compose_equivalence test_compose_equivalence.c)
+
+breeze_add_test(test_allocator test_allocator.c)
