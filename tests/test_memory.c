@@ -230,15 +230,13 @@ static void test_destroy_nested_running(void)
     TEST_ASSERT_EQUAL_STRING("bEbTbFcEcTcA", a.trace);
 }
 
-static void test_unsupported_parallel_after_success(void)
+static void test_parallel_after_success(void)
 {
     sequence(); action(&success);
     TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
     action(&success); end(); end(); build();
-    breeze_status_t status = BREEZE_RUNNING;
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_NODE, breeze_tick(a.instance, &status));
-    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
-    TEST_ASSERT_EQUAL_STRING("aEaTaS", a.trace);
+    expect_tick(&a, BREEZE_SUCCESS);
+    TEST_ASSERT_EQUAL_STRING("aEaTaSaEaTaS", a.trace);
 }
 
 int main(void)
@@ -254,6 +252,6 @@ int main(void)
     RUN_TEST(test_independent_cursors);
     RUN_TEST(test_error_resets_nested_progress);
     RUN_TEST(test_destroy_nested_running);
-    RUN_TEST(test_unsupported_parallel_after_success);
+    RUN_TEST(test_parallel_after_success);
     return UNITY_END();
 }

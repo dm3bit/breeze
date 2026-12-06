@@ -310,7 +310,7 @@ static void test_null_arguments(void)
     expect_trace(&a, "");
 }
 
-static void test_unsupported_composite(void)
+static void test_inverter_parallel(void)
 {
     TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
     TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
@@ -318,10 +318,8 @@ static void test_unsupported_composite(void)
     TEST_ASSERT_TRUE(breeze_builder_end(builder));
     TEST_ASSERT_TRUE(breeze_builder_end(builder));
     build();
-    breeze_status_t status = BREEZE_RUNNING;
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_NODE, breeze_tick(a.instance, &status));
-    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
-    expect_trace(&a, "");
+    expect_tick(&a, BREEZE_FAILURE);
+    expect_trace(&a, "ETS");
 }
 
 int main(void)
@@ -340,6 +338,6 @@ int main(void)
     RUN_TEST(test_invalid_status_cleanup);
     RUN_TEST(test_reentrant_operations);
     RUN_TEST(test_null_arguments);
-    RUN_TEST(test_unsupported_composite);
+    RUN_TEST(test_inverter_parallel);
     return UNITY_END();
 }

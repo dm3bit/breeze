@@ -103,8 +103,12 @@ breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* conte
 void breeze_instance_destroy(breeze_instance_t* instance);
 /* Evaluates from the root. On error, *status is unchanged.
  * Invalid callback status aborts active actions and resets execution progress.
- * Supports Action, Condition, Inverter and both Sequence/Selector policies.
- * Parallel reports BREEZE_ERROR_UNSUPPORTED_NODE when visited.
+ * Supports all declared node types. Parallel visits pending and running
+ * children once per tick in declaration order, caching terminal results.
+ * ALL fails on the first failure and succeeds when all children succeed.
+ * ANY succeeds on the first success and fails when all children fail.
+ * A decisive result stops traversal immediately, aborts remaining active
+ * descendants in declaration order, and resets progress for the next activation.
  * Memory composites resume their running child; reactive composites start
  * from the first child every tick. A displaced running subtree is aborted
  * synchronously after evaluating its replacement. Both policies restart

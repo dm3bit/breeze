@@ -160,6 +160,62 @@ static breeze_error_t tick_reactive_composite(
     return BREEZE_ERROR_NONE;
 }
 
+static breeze_error_t tick_parallel(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* nodes = instance->tree->nodes;
+    const breeze_node_t* node = &nodes[index];
+    breeze_parallel_child_state_t* children =
+        breeze_instance_state(instance, node->state_offset);
+    const bool all = node->data.parallel.policy == BREEZE_PARALLEL_ALL;
+    const breeze_status_t decisive = all ? BREEZE_FAILURE : BREEZE_SUCCESS;
+    bool running = false;
+    breeze_node_index_t child = index + 1u;
+
+    for (size_t i = 0; i < node->data.parallel.child_count; ++i) {
+        if (children[i] == BREEZE_PARALLEL_CHILD_PENDING ||
+            children[i] == BREEZE_PARALLEL_CHILD_RUNNING) {
+            breeze_status_t result;
+            const breeze_error_t error = tick_node(instance, child, &result);
+
+            if (error != BREEZE_ERROR_NONE) {
+                return error;
+            }
+
+            if (result == decisive) {
+                /* Reset cached results and abort all remaining active descendants
+                 * in declaration order, including unvisited running siblings. */
+                breeze_runtime_abort_subtree(instance, index);
+                *status = result;
+                return BREEZE_ERROR_NONE;
+            }
+
+            children[i] = result == BREEZE_RUNNING ? BREEZE_PARALLEL_CHILD_RUNNING :
+                result == BREEZE_SUCCESS ? BREEZE_PARALLEL_CHILD_SUCCESS :
+                BREEZE_PARALLEL_CHILD_FAILURE;
+        }
+
+        if (children[i] == BREEZE_PARALLEL_CHILD_RUNNING) {
+            running = true;
+        }
+        child = nodes[child].subtree_end;
+    }
+
+    if (running) {
+        *status = BREEZE_RUNNING;
+    } else {
+        /* Every child has completed with the non-decisive terminal status. */
+        for (size_t i = 0; i < node->data.parallel.child_count; ++i) {
+            children[i] = BREEZE_PARALLEL_CHILD_PENDING;
+        }
+        *status = all ? BREEZE_SUCCESS : BREEZE_FAILURE;
+    }
+    return BREEZE_ERROR_NONE;
+}
+
 static breeze_error_t tick_node(
     breeze_instance_t* instance,
     breeze_node_index_t index,
@@ -220,7 +276,7 @@ static breeze_error_t tick_node(
             );
 
         case BREEZE_NODE_PARALLEL:
-            return BREEZE_ERROR_UNSUPPORTED_NODE;
+            return tick_parallel(instance, index, status);
     }
 
     return BREEZE_ERROR_UNSUPPORTED_NODE;
