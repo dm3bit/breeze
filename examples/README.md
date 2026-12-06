@@ -1,0 +1,42 @@
+# Guard simulation
+
+A deterministic public-API-only example. No graphics, ECS, threads, real-time clock,
+Unity or ubench are required. Two guards share one tree and have separate contexts
+and execution state. One simulation tick represents an application update, not a
+fixed duration in seconds.
+
+```sh
+cmake -S . -B build/examples -DCMAKE_BUILD_TYPE=Debug \
+  -DBREEZE_BUILD_TESTS=OFF -DBREEZE_BUILD_BENCHMARKS=OFF \
+  -DBREEZE_BUILD_EXAMPLES=ON
+cmake --build build/examples --parallel
+./build/examples/examples/breeze_guard
+```
+
+```text
+Reactive Selector
+  Reactive Sequence
+    Enemy visible?
+    Parallel ALL
+      Memory Sequence
+        Retry(3): Find path
+        Move (2 ticks)
+        Repeat(2): Fire
+      Track (5 ticks)
+  Patrol (running)
+```
+
+Alpha sees an enemy on ticks 2–3 and loses sight on tick 4; its move and
+tracking actions are cancelled. Bravo sees an enemy on ticks 3–7, retries
+pathfinding, completes movement and two shots, and finishes tracking on tick 7.
+Both return to patrol before shutdown. Pathfinding is simulated: each guard's
+first attempt in the scenario fails, later attempts succeed. No actual pathfinding,
+physics or rendering is implemented.
+
+The example checks root statuses, cancellation, shot counts and balanced action
+lifecycles even in Release builds, returning nonzero on failure. If both tests
+and examples are enabled, CMake also registers `example_guard` with CTest.
+The application owns contexts and static parameter objects; instances are
+always destroyed before their shared tree. Action-local progress is initialized
+in enter callbacks. The example models each action kind as having its own
+resource slot so exiting patrol cannot accidentally cancel combat tracking.
