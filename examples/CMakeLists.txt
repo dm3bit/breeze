@@ -31,3 +31,33 @@ endif()
 if(BREEZE_BUILD_TESTS)
     add_test(NAME example_visualize COMMAND breeze_visualize)
 endif()
+
+add_executable(breeze_debug_guard debug_guard.c)
+target_link_libraries(breeze_debug_guard PRIVATE breeze::breeze)
+breeze_configure_target(breeze_debug_guard)
+if(BREEZE_ENABLE_LTO)
+    set_property(TARGET breeze_debug_guard PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
+if(BREEZE_BUILD_TESTS)
+    add_test(NAME example_debug_guard COMMAND breeze_debug_guard --self-test)
+    add_test(NAME example_debug_guard_cli
+        COMMAND ${CMAKE_COMMAND}
+            -DDEBUGGER=$<TARGET_FILE:breeze_debug_guard>
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debug_guard_cli
+            -DTRACE_ENABLED=${BREEZE_ENABLE_TRACE}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/debug_guard_cli.cmake)
+endif()
+
+add_executable(breeze_modular_guard modular_guard.c)
+target_link_libraries(breeze_modular_guard PRIVATE breeze::breeze)
+breeze_configure_target(breeze_modular_guard)
+if(BREEZE_ENABLE_LTO)
+    set_property(TARGET breeze_modular_guard PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
+if(BREEZE_BUILD_TESTS)
+    add_test(NAME example_modular_guard COMMAND breeze_modular_guard)
+    add_test(NAME example_modular_guard_dot
+        COMMAND ${CMAKE_COMMAND}
+            -DEXAMPLE=$<TARGET_FILE:breeze_modular_guard>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/modular_guard_cli.cmake)
+endif()

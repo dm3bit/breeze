@@ -99,3 +99,8 @@ compared only when meaningful under the inspection contract. The guard tests
 also compare application lifecycle counters and random draw counts. These are
 bounded deterministic differential tests, not exhaustive or independent proofs
 of interpreter correctness; both versions use the same runtime.
+
+## Modular archetype example (BT10.5)
+
+See [MODULAR_GUARD.md](MODULAR_GUARD.md) for the reusable behavior library,
+three composed archetypes, deterministic simulation and DOT export commands.

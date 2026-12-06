@@ -1,0 +1,17 @@
+foreach(archetype Guard Berserker Scout)
+    foreach(mode --dot --state-dot)
+        execute_process(COMMAND "${EXAMPLE}" "${mode}" "${archetype}"
+            RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+        if(NOT result EQUAL 0 OR NOT output MATCHES "^digraph Breeze" OR
+           NOT output MATCHES "${archetype}" OR NOT output MATCHES "n0 -> n1")
+            message(FATAL_ERROR "${mode} ${archetype}: ${result}: ${error}\n${output}")
+        endif()
+        if(output MATCHES "scenario passed" OR output MATCHES "state bytes")
+            message(FATAL_ERROR "Non-DOT output in ${mode} ${archetype}")
+        endif()
+    endforeach()
+endforeach()
+execute_process(COMMAND "${EXAMPLE}" --dot Unknown RESULT_VARIABLE result)
+if(result EQUAL 0)
+    message(FATAL_ERROR "Invalid archetype accepted")
+endif()
