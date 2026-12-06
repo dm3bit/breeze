@@ -261,6 +261,133 @@ static void test_metadata_only(void)
     expect_tick(BREEZE_SUCCESS);
 }
 
+static void test_exact_depth_boundary(void)
+{
+    /* A two-level source fits beneath 126 open decorators, not 127. */
+    TEST_ASSERT_TRUE(breeze_builder_succeeder(builder));
+    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &parameter, sizeof(parameter)));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "DeepLeaf"));
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    source = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(source);
+    breeze_builder_reset(builder);
+    for (size_t i = 0; i < BREEZE_MAX_TREE_DEPTH - 2u; ++i) {
+        TEST_ASSERT_TRUE(breeze_builder_succeeder(builder));
+    }
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    for (size_t i = 0; i < BREEZE_MAX_TREE_DEPTH - 2u; ++i) {
+        TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    }
+    destination = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(destination);
+    TEST_ASSERT_EQUAL_UINT(BREEZE_MAX_TREE_DEPTH, destination->node_count);
+    breeze_node_info_t info;
+    for (size_t i = 0; i < BREEZE_MAX_TREE_DEPTH; ++i) {
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i, &info));
+        TEST_ASSERT_EQUAL_UINT(BREEZE_MAX_TREE_DEPTH, info.subtree_end);
+    }
+    TEST_ASSERT_EQUAL_STRING("DeepLeaf", info.name);
+    instance = breeze_instance_create(destination, NULL);
+    TEST_ASSERT_NOT_NULL(instance);
+    expect_tick(BREEZE_SUCCESS);
+    breeze_builder_reset(builder);
+    /* The maximum-depth tree can itself be copied as a root. */
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, destination));
+    breeze_tree_t* copy = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(copy);
+    TEST_ASSERT_EQUAL_UINT(BREEZE_MAX_TREE_DEPTH, breeze_tree_get_node_count(copy));
+    breeze_tree_destroy(copy);
+    breeze_builder_reset(builder);
+    for (size_t i = 0; i < BREEZE_MAX_TREE_DEPTH - 1u; ++i) {
+        TEST_ASSERT_TRUE(breeze_builder_succeeder(builder));
+    }
+    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_DEPTH_LIMIT, breeze_builder_get_error(builder));
+    TEST_ASSERT_FALSE(breeze_builder_end(builder));
+    TEST_ASSERT_NULL(breeze_builder_build(builder));
+    breeze_builder_reset(builder);
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    copy = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(copy);
+    breeze_tree_destroy(copy);
+    expect_tick(BREEZE_SUCCESS);
+}
+
+static void test_wide_composition(void)
+{
+    enum { WIDTH = 129, COPIES = 9 };
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    for (size_t i = 0; i < WIDTH; ++i) {
+        TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &parameter, sizeof(parameter)));
+        TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "WideLeaf"));
+        TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, (uint64_t)i + 1u));
+    }
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    source = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(source);
+    breeze_builder_reset(builder);
+    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
+    for (size_t i = 0; i < COPIES; ++i) {
+        TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    }
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    breeze_tree_destroy(source);
+    source = NULL;
+    build_destination();
+    TEST_ASSERT_EQUAL_UINT(1 + COPIES * (WIDTH + 1), destination->node_count);
+    TEST_ASSERT_EQUAL_UINT(COPIES * WIDTH, destination->owned_parameters->count);
+    TEST_ASSERT_EQUAL_UINT(COPIES * WIDTH, destination->metadata->count);
+    for (size_t i = 0; i < COPIES; ++i) {
+        const size_t root = 1u + i * (WIDTH + 1u);
+        breeze_node_info_t info;
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, root, &info));
+        TEST_ASSERT_EQUAL_UINT(root + WIDTH + 1u, info.subtree_end);
+        for (size_t j = 0; j < WIDTH; ++j) {
+            const size_t index = root + j + 1u;
+            const size_t record = i * WIDTH + j;
+            TEST_ASSERT_EQUAL_UINT(index, destination->owned_parameters->entries[record].index);
+            TEST_ASSERT_EQUAL_UINT(sizeof(parameter), destination->owned_parameters->entries[record].size);
+            TEST_ASSERT_EQUAL_UINT(0, (uintptr_t)destination->nodes[index].data.condition.parameters % _Alignof(max_align_t));
+            TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, index, &info));
+            TEST_ASSERT_EQUAL_UINT(index + 1u, info.subtree_end);
+            TEST_ASSERT_EQUAL_STRING("WideLeaf", info.name);
+            TEST_ASSERT_EQUAL_UINT(j + 1u, info.id);
+        }
+    }
+    breeze_node_state_info_t state;
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_inspect_node(instance, 0, &state));
+    TEST_ASSERT_EQUAL_UINT(COPIES, state.state.parallel_child_count);
+    expect_tick(BREEZE_SUCCESS);
+}
+
+static void test_composed_state_overflow(void)
+{
+    /* Each definition is valid alone, but their combined state cannot fit.
+     * Never allocate the huge instance state; only build definitions. */
+    const breeze_action_desc_t desc = {
+        .tick = tick, .state_size = SIZE_MAX / 2u, .state_alignment = 1,
+    };
+    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
+    source = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(source);
+    const size_t original_size = breeze_tree_get_instance_memory_size(source);
+    TEST_ASSERT_TRUE(original_size > SIZE_MAX / 2u);
+    breeze_builder_reset(builder);
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    TEST_ASSERT_NULL(breeze_builder_build(builder));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OVERFLOW, breeze_builder_get_error(builder));
+    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_TRUE(original_size == breeze_tree_get_instance_memory_size(source));
+    breeze_builder_reset(builder);
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    destination = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(destination);
+    TEST_ASSERT_TRUE(original_size == breeze_tree_get_instance_memory_size(destination));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -269,5 +396,8 @@ int main(void)
     RUN_TEST(test_rejections_and_reset);
     RUN_TEST(test_owned_and_metadata);
     RUN_TEST(test_metadata_only);
+    RUN_TEST(test_exact_depth_boundary);
+    RUN_TEST(test_wide_composition);
+    RUN_TEST(test_composed_state_overflow);
     return UNITY_END();
 }

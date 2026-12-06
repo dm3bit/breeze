@@ -1,4 +1,4 @@
-# Subtree composition (BT10.2)
+# Subtree composition (BT10.3)
 
 `breeze_builder_append_tree(builder, tree)` appends a finalized definition as
 one complete child of the currently open composite/decorator, or as the root
@@ -43,3 +43,35 @@ breeze_tree_t* tree = breeze_builder_build(builder);
 ```
 
 Check all returned values (or the sticky builder error) in real applications.
+
+## Structural limits and failure recovery (BT10.3)
+
+Depth counts nodes on the longest root-to-leaf path, including both endpoints.
+A two-level subtree fits beneath 126 open decorators (128 levels total), but
+not beneath 127. A complete maximum-depth definition can be appended as a
+root. Ordinary decorator arity and single-root rules still apply. The builder
+can encounter a depth error partway through copying an otherwise valid source.
+
+State offsets and aggregate size are validated again at finalization. Even if
+each source definition has a valid state layout, combining them can overflow
+`size_t`. Such a build fails with `BREEZE_ERROR_OVERFLOW` and leaves a sticky
+builder error. No large instance allocation is required to exercise this case.
+
+The composition tests cover 128/129-level boundaries, a 1,171-node definition
+with 1,161 owned parameters and metadata entries, and aggregate state-size
+overflow. They check remapped topology, metadata indices, parameter alignment,
+Parallel arity and execution. The actual maximum representable node count is
+not exercised by constructing billions of nodes.
+
+The Linux GNU-compatible linker-wrapping suite counts malloc/realloc calls on
+a successful composition, then independently fails each observed allocation
+position using a fresh builder. It covers a 61-node mixed source appended as a
+root and as a second child beneath Parallel, plus finalization of two copies.
+Each position is tested with direct destruction and reset/reuse. Allocation
+failure must be sticky; subsequent build must fail and source definitions must
+remain inspectable and executable. The finalization sweep covers the tree
+header, node array, stateful index, packed owned parameters and metadata block.
+The sweep is exhaustive for these fixtures, not for every possible allocation
+sequence or platform. Linker wrapping is excluded in LTO builds as before.
+
+No production implementation changes are required by this increment.

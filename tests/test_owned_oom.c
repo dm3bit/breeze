@@ -5,18 +5,21 @@
 #include "unity.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 
 void* __real_malloc(size_t size);
 void* __real_realloc(void* pointer, size_t size);
 
 static bool armed;
 static size_t remaining;
+static size_t attempts;
 
 static bool fail_allocation(void)
 {
     if (!armed) {
         return false;
     }
+    ++attempts;
     if (remaining != 0) {
         --remaining;
         return false;
@@ -145,11 +148,178 @@ static void test_metadata_allocation_failures(void)
     breeze_builder_destroy(builder);
 }
 
+/* Large enough to force multiple node and metadata vector reallocations.
+ * Both owned leaf kinds, borrowed leaves, names and ID-only records occur. */
+static breeze_status_t action(void* context, const void* parameters, void* state)
+{
+    (void)state;
+    return condition(context, parameters) ? BREEZE_SUCCESS : BREEZE_FAILURE;
+}
+
+static const bool true_value = true;
+
+static breeze_tree_t* make_composition_source(void)
+{
+    breeze_builder_t* builder = breeze_builder_create();
+    TEST_ASSERT_NOT_NULL(builder);
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Reusable"));
+    for (size_t i = 0; i < 20; ++i) {
+        const breeze_action_desc_t desc = {.tick = action, .parameters = &true_value};
+        TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &true_value, sizeof(true_value)));
+        TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Condition"));
+        TEST_ASSERT_TRUE(breeze_builder_action_copy(builder, &desc, sizeof(true_value)));
+        TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Action"));
+        TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &true_value));
+        TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, (uint64_t)i + 1u));
+    }
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    breeze_tree_t* tree = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(tree);
+    breeze_builder_destroy(builder);
+    return tree;
+}
+
+static void verify_source(const breeze_tree_t* tree)
+{
+    TEST_ASSERT_EQUAL_UINT(61, breeze_tree_get_node_count(tree));
+    breeze_node_info_t info;
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(tree, 0, &info));
+    TEST_ASSERT_EQUAL_STRING("Reusable", info.name);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(tree, 60, &info));
+    TEST_ASSERT_EQUAL_UINT(20, info.id);
+    breeze_instance_t* instance = breeze_instance_create(tree, NULL);
+    TEST_ASSERT_NOT_NULL(instance);
+    breeze_status_t status = BREEZE_FAILURE;
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
+    TEST_ASSERT_EQUAL_INT(BREEZE_SUCCESS, status);
+    breeze_instance_destroy(instance);
+}
+
+static breeze_builder_t* make_destination(const breeze_tree_t* source, bool prefix)
+{
+    breeze_builder_t* builder = breeze_builder_create();
+    TEST_ASSERT_NOT_NULL(builder);
+    if (prefix) {
+        TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
+        TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    }
+    return builder;
+}
+
+static void verify_recovery(breeze_builder_t* builder, const breeze_tree_t* source)
+{
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OUT_OF_MEMORY, breeze_builder_get_error(builder));
+    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, NULL));
+    TEST_ASSERT_FALSE(breeze_builder_end(builder));
+    TEST_ASSERT_FALSE(breeze_builder_set_node_name(builder, "Rejected"));
+    TEST_ASSERT_NULL(breeze_builder_build(builder));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OUT_OF_MEMORY, breeze_builder_get_error(builder));
+    breeze_builder_reset(builder);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_builder_get_error(builder));
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    breeze_tree_t* tree = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(tree);
+    verify_source(tree);
+    breeze_tree_destroy(tree);
+}
+
+static void sweep_append(bool prefix)
+{
+    breeze_tree_t* source = make_composition_source();
+    breeze_builder_t* builder = make_destination(source, prefix);
+    /* Count actual allocations in a successful operation, then fail each. */
+    remaining = SIZE_MAX;
+    attempts = 0;
+    armed = true;
+    const bool ok = breeze_builder_append_tree(builder, source);
+    armed = false;
+    const size_t count = attempts;
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_TRUE(count > 100);
+    breeze_builder_destroy(builder);
+    for (size_t i = 0; i < count; ++i) {
+        /* Exercise direct destruction and reset/reuse at every position. */
+        for (size_t recover = 0; recover < 2; ++recover) {
+            builder = make_destination(source, prefix);
+            remaining = i;
+            attempts = 0;
+            armed = true;
+            const bool appended = breeze_builder_append_tree(builder, source);
+            armed = false;
+            TEST_ASSERT_FALSE(appended);
+            TEST_ASSERT_EQUAL_UINT(i + 1u, attempts);
+            TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OUT_OF_MEMORY, breeze_builder_get_error(builder));
+            TEST_ASSERT_NULL(breeze_builder_build(builder));
+            if (recover) {
+                verify_recovery(builder, source);
+            }
+            breeze_builder_destroy(builder);
+            verify_source(source);
+        }
+    }
+    printf("composition append (%s): %zu allocation failure positions\n", prefix ? "second child" : "root", count);
+    breeze_tree_destroy(source);
+}
+
+static void test_composition_append_failures(void)
+{
+    sweep_append(false);
+    sweep_append(true);
+}
+
+static breeze_builder_t* finalized_builder(const breeze_tree_t* source)
+{
+    breeze_builder_t* builder = make_destination(source, true);
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    return builder;
+}
+
+static void test_composition_finalization_failures(void)
+{
+    breeze_tree_t* source = make_composition_source();
+    breeze_builder_t* builder = finalized_builder(source);
+    remaining = SIZE_MAX;
+    attempts = 0;
+    armed = true;
+    breeze_tree_t* tree = breeze_builder_build(builder);
+    armed = false;
+    const size_t count = attempts;
+    TEST_ASSERT_NOT_NULL(tree);
+    TEST_ASSERT_EQUAL_UINT(5, count);
+    breeze_tree_destroy(tree);
+    breeze_builder_destroy(builder);
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t recover = 0; recover < 2; ++recover) {
+            builder = finalized_builder(source);
+            remaining = i;
+            attempts = 0;
+            armed = true;
+            tree = breeze_builder_build(builder);
+            armed = false;
+            TEST_ASSERT_NULL(tree);
+            TEST_ASSERT_EQUAL_UINT(i + 1u, attempts);
+            TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OUT_OF_MEMORY, breeze_builder_get_error(builder));
+            TEST_ASSERT_NULL(breeze_builder_build(builder));
+            if (recover) {
+                verify_recovery(builder, source);
+            }
+            breeze_builder_destroy(builder);
+            verify_source(source);
+        }
+    }
+    printf("composition finalization: %zu allocation failure positions\n", count);
+    breeze_tree_destroy(source);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_append_allocation_failures);
     RUN_TEST(test_build_allocation_failures);
     RUN_TEST(test_metadata_allocation_failures);
+    RUN_TEST(test_composition_append_failures);
+    RUN_TEST(test_composition_finalization_failures);
     return UNITY_END();
 }
