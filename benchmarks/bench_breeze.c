@@ -8,4 +8,4 @@ UBENCH(breeze, version)
     version_sink = breeze_version();
 }
 
-UBENCH_MAIN();
+UBENCH_MAIN()

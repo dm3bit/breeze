@@ -70,6 +70,57 @@ static breeze_error_t tick_node(
     breeze_instance_t* instance,
     breeze_node_index_t index,
     breeze_status_t* status
+);
+
+static breeze_error_t tick_memory_composite(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t continue_status,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* nodes = instance->tree->nodes;
+    const breeze_node_t* node = &nodes[index];
+    breeze_composite_state_t* state =
+        breeze_instance_state(instance, node->state_offset);
+
+    breeze_node_index_t child = state->running_child;
+    if (child == BREEZE_INVALID_NODE_INDEX) {
+        child = index + 1u;
+    }
+
+    while (child < node->subtree_end) {
+        breeze_status_t result;
+        const breeze_error_t error = tick_node(instance, child, &result);
+
+        if (error != BREEZE_ERROR_NONE) {
+            return error;
+        }
+
+        if (result == BREEZE_RUNNING) {
+            state->running_child = child;
+            *status = result;
+            return BREEZE_ERROR_NONE;
+        }
+
+        if (result != continue_status) {
+            state->running_child = BREEZE_INVALID_NODE_INDEX;
+            *status = result;
+            return BREEZE_ERROR_NONE;
+        }
+
+        child = nodes[child].subtree_end;
+    }
+
+    state->running_child = BREEZE_INVALID_NODE_INDEX;
+    *status = continue_status;
+    return BREEZE_ERROR_NONE;
+}
+
+static breeze_error_t tick_node(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
 )
 {
     const breeze_node_t* node = &instance->tree->nodes[index];
@@ -110,6 +161,16 @@ static breeze_error_t tick_node(
 
         case BREEZE_NODE_SEQUENCE:
         case BREEZE_NODE_SELECTOR:
+            if (node->data.composite.policy != BREEZE_COMPOSITE_MEMORY) {
+                return BREEZE_ERROR_UNSUPPORTED_NODE;
+            }
+            return tick_memory_composite(
+                instance,
+                index,
+                node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
+                status
+            );
+
         case BREEZE_NODE_PARALLEL:
             return BREEZE_ERROR_UNSUPPORTED_NODE;
     }

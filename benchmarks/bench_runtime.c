@@ -3,6 +3,8 @@
 #include "ubench.h"
 #include <stdlib.h>
 
+#define BREEZE_BENCH_TICKS 4096u
+
 typedef struct {
     breeze_tree_t* tree;
     breeze_instance_t* instance;
@@ -80,24 +82,34 @@ static void measure_tick(bench_case_t* item, breeze_status_t expected)
     status_sink = status;
 }
 
+static void measure_ticks(
+    bench_case_t* item,
+    breeze_status_t expected
+)
+{
+    for (unsigned i = 0; i < BREEZE_BENCH_TICKS; ++i) {
+        measure_tick(item, expected);
+    }
+}
+
 UBENCH(runtime, condition)
 {
-    measure_tick(&condition_case, BREEZE_SUCCESS);
+    measure_ticks(&condition_case, BREEZE_SUCCESS);
 }
 
 UBENCH(runtime, immediate_action)
 {
-    measure_tick(&success_case, BREEZE_SUCCESS);
+    measure_ticks(&success_case, BREEZE_SUCCESS);
 }
 
 UBENCH(runtime, running_action)
 {
-    measure_tick(&running_case, BREEZE_RUNNING);
+    measure_ticks(&running_case, BREEZE_RUNNING);
 }
 
 UBENCH(runtime, inverter_condition)
 {
-    measure_tick(&inverter_case, BREEZE_FAILURE);
+    measure_ticks(&inverter_case, BREEZE_FAILURE);
 }
 
 UBENCH_STATE();

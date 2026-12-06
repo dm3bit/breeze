@@ -103,8 +103,9 @@ breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* conte
 void breeze_instance_destroy(breeze_instance_t* instance);
 /* Evaluates from the root. On error, *status is unchanged.
  * Invalid callback status aborts active actions and resets execution progress.
- * BT4.2 supports Action, Condition and Inverter only; composite execution
- * reports BREEZE_ERROR_UNSUPPORTED_NODE. Same-instance reentry is rejected.
+ * Supports Action, Condition, Inverter and memory Sequence/Selector.
+ * Reactive composites and Parallel report BREEZE_ERROR_UNSUPPORTED_NODE
+ * when visited. Memory composites restart after a terminal result. Same-instance reentry is rejected.
  * Callbacks must return normally; concurrent access to one instance requires
  * external synchronization. */
 breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status);
