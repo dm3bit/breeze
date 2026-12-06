@@ -114,6 +114,14 @@ bool breeze_builder_failer(breeze_builder_t* builder);
  * progress on terminal result or abort. */
 bool breeze_builder_repeat(breeze_builder_t* builder, size_t count);
 bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts);
+/* Unbounded repetition, exactly one child evaluation per decorator visit.
+ * RepeatForever: SUCCESS or RUNNING -> RUNNING, FAILURE -> FAILURE.
+ * RepeatUntilFailure: SUCCESS or RUNNING -> RUNNING, FAILURE -> SUCCESS.
+ * RetryUntilSuccess: FAILURE or RUNNING -> RUNNING, SUCCESS -> SUCCESS.
+ * All require one child, store no local progress, and propagate errors. */
+bool breeze_builder_repeat_forever(breeze_builder_t* builder);
+bool breeze_builder_repeat_until_failure(breeze_builder_t* builder);
+bool breeze_builder_retry_until_success(breeze_builder_t* builder);
 /* Positive evaluation budget. The final allowed child evaluation may finish
  * normally; if still RUNNING, cancel the child and return FAILURE immediately. */
 bool breeze_builder_timeout(breeze_builder_t* builder, size_t ticks);

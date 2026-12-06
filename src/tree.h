@@ -26,6 +26,9 @@ typedef enum {
     BREEZE_NODE_TIMEOUT_TIME,
     BREEZE_NODE_COOLDOWN,
     BREEZE_NODE_COOLDOWN_TIME,
+    BREEZE_NODE_REPEAT_FOREVER,
+    BREEZE_NODE_REPEAT_UNTIL_FAILURE,
+    BREEZE_NODE_RETRY_UNTIL_SUCCESS,
 } breeze_node_type_t;
 
 static inline bool breeze_node_is_decorator(breeze_node_type_t type)
@@ -34,7 +37,8 @@ static inline bool breeze_node_is_decorator(breeze_node_type_t type)
            type == BREEZE_NODE_FAILER || type == BREEZE_NODE_REPEAT ||
            type == BREEZE_NODE_RETRY || type == BREEZE_NODE_TIMEOUT ||
            type == BREEZE_NODE_TIMEOUT_TIME || type == BREEZE_NODE_COOLDOWN ||
-           type == BREEZE_NODE_COOLDOWN_TIME;
+           type == BREEZE_NODE_COOLDOWN_TIME || type == BREEZE_NODE_REPEAT_FOREVER ||
+           type == BREEZE_NODE_REPEAT_UNTIL_FAILURE || type == BREEZE_NODE_RETRY_UNTIL_SUCCESS;
 }
 
 typedef struct {

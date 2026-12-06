@@ -422,6 +422,26 @@ static breeze_error_t tick_node(
             return BREEZE_ERROR_NONE;
         }
 
+        case BREEZE_NODE_REPEAT_FOREVER:
+        case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
+        case BREEZE_NODE_RETRY_UNTIL_SUCCESS: {
+            breeze_status_t result;
+            const breeze_error_t error = tick_node(instance, index + 1u, &result);
+            if (error != BREEZE_ERROR_NONE) {
+                return error;
+            }
+
+            if (node->type == BREEZE_NODE_RETRY_UNTIL_SUCCESS) {
+                *status = result == BREEZE_SUCCESS ? BREEZE_SUCCESS : BREEZE_RUNNING;
+            } else if (result == BREEZE_FAILURE) {
+                *status = node->type == BREEZE_NODE_REPEAT_UNTIL_FAILURE
+                    ? BREEZE_SUCCESS : BREEZE_FAILURE;
+            } else {
+                *status = BREEZE_RUNNING;
+            }
+            return BREEZE_ERROR_NONE;
+        }
+
         case BREEZE_NODE_TIMEOUT:
             return tick_timeout(instance, index, status);
 

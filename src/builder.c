@@ -403,6 +403,21 @@ bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts)
     return repetition(builder, BREEZE_NODE_RETRY, attempts);
 }
 
+bool breeze_builder_repeat_forever(breeze_builder_t* builder)
+{
+    return append(builder, (breeze_node_t) { .type = BREEZE_NODE_REPEAT_FOREVER }, true);
+}
+
+bool breeze_builder_repeat_until_failure(breeze_builder_t* builder)
+{
+    return append(builder, (breeze_node_t) { .type = BREEZE_NODE_REPEAT_UNTIL_FAILURE }, true);
+}
+
+bool breeze_builder_retry_until_success(breeze_builder_t* builder)
+{
+    return append(builder, (breeze_node_t) { .type = BREEZE_NODE_RETRY_UNTIL_SUCCESS }, true);
+}
+
 bool breeze_builder_timeout(breeze_builder_t* builder, size_t ticks)
 {
     if (ticks == 0) {

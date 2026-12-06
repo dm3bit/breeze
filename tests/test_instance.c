@@ -141,6 +141,9 @@ static void test_initial_state(void)
             case BREEZE_NODE_FAILER:
                 TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
                 break;
+            case BREEZE_NODE_REPEAT_FOREVER:
+            case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
+            case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:
                 TEST_ASSERT_NULL(state);
@@ -193,6 +196,9 @@ static void test_alignment_and_inline_storage(void)
             case BREEZE_NODE_FAILER:
                 TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
                 break;
+            case BREEZE_NODE_REPEAT_FOREVER:
+            case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
+            case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:
                 TEST_ASSERT_NULL(state);

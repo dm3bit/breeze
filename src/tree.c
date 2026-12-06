@@ -124,6 +124,9 @@ static breeze_error_t validate_node(
             }
             return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
 
+        case BREEZE_NODE_REPEAT_FOREVER:
+        case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
+        case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER:
         case BREEZE_NODE_INVERTER:
@@ -329,6 +332,9 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
                 }
                 break;
 
+            case BREEZE_NODE_REPEAT_FOREVER:
+            case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
+            case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
             case BREEZE_NODE_SUCCEEDER:
             case BREEZE_NODE_FAILER:
             case BREEZE_NODE_CONDITION:
