@@ -50,6 +50,7 @@ add_library(breeze STATIC
     src/std.c
     src/inspect.c
     src/trace.c
+    src/visualize.c
 )
 
 add_library(breeze::breeze ALIAS breeze)
