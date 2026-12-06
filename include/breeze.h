@@ -184,7 +184,29 @@ size_t breeze_tree_get_instance_memory_size(const breeze_tree_t* tree);
  * until destruction. Returns NULL on invalid tree, size overflow or allocation
  * failure. Custom action state is uninitialized until the application writes it. */
 breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* context);
-/* Aborts active actions before freeing storage. NULL is harmless.
+/* Custom allocation uses a copied descriptor. Its context must outlive the
+ * instance. NULL or incomplete descriptors are rejected. */
+breeze_instance_t* breeze_instance_create_with_allocator(
+    const breeze_tree_t* tree,
+    void* context,
+    const breeze_allocator_t* allocator
+);
+/* Required bytes and alignment for caller-owned storage; zero on invalid
+ * tree (or size overflow for the size query). Values depend on build mode. */
+size_t breeze_instance_get_storage_size(const breeze_tree_t* tree);
+size_t breeze_instance_get_storage_alignment(const breeze_tree_t* tree);
+/* Initializes suitably aligned, writable storage of at least the queried size.
+ * Storage must have no declared type (e.g. malloc or a malloc-backed pool),
+ * must not overlap live objects, and must remain stable until destruction.
+ * Invalid arguments leave storage untouched. Destroy before reusing storage. */
+breeze_instance_t* breeze_instance_init(
+    const breeze_tree_t* tree,
+    void* context,
+    void* storage,
+    size_t storage_size
+);
+/* Aborts active actions before releasing allocator-owned storage. Caller-owned
+ * storage is not freed; the instance lifetime ends on return. NULL is harmless.
  * A call from a callback on the same busy instance is ignored. */
 void breeze_instance_destroy(breeze_instance_t* instance);
 /* Evaluates from the root. On error, *status is unchanged.

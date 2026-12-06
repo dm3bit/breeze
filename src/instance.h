@@ -12,6 +12,7 @@ struct breeze_instance {
     void* context;
     unsigned char* memory;
     bool busy;
+    unsigned char ownership;
 #ifdef BREEZE_ENABLE_TRACE
     breeze_trace_fn trace_sink;
     void* trace_context;

@@ -140,3 +140,46 @@ lifecycle callbacks before releasing memory.
 BT11.4–6: further cross-domain failure and ownership tests, arena/pool examples,
 performance and layout acceptance. No mutable global allocator. No allocation
 callbacks during ordinary ticking. These are future integration objectives.
+
+## Instance allocation (BT11.3)
+
+Instances have three independent storage modes:
+
+- `breeze_instance_create(tree, context)` continues to use one malloc and free.
+- `breeze_instance_create_with_allocator(tree, context, &allocator)` copies the
+  complete allocator descriptor into a fundamentally aligned allocation prefix.
+  One allocation includes prefix, instance header and state; destruction passes
+  the original pointer and exact requested size to the copied allocator. No
+  resize is needed. The allocator context must outlive destruction. An invalid
+  descriptor, layout overflow or allocation failure returns NULL.
+- `breeze_instance_init(tree, context, storage, size)` uses caller-owned storage
+  and performs no library allocation. Query required bytes and alignment via
+  `breeze_instance_get_storage_size` and `breeze_instance_get_storage_alignment`.
+  The size query returns zero for NULL or overflow; alignment returns zero for
+  NULL. Storage must be writable, aligned, nonoverlapping with live objects,
+  and have no declared type (e.g. malloc-backed storage or a pool carved from
+  such storage). A declared character array is not a portable substitute under
+  C17 effective-type rules. The storage remains stable for the instance lifetime.
+  Invalid initialization arguments do not write to storage. Extra bytes beyond
+  the required size are not used. For pool slots, round the stride up to the
+  queried alignment, checking arithmetic for overflow. Query sizes again if
+  the tree or tracing build configuration changes.
+
+All modes use `breeze_instance_destroy`: outstanding actions are cancelled,
+trace reset/exit events are delivered when enabled, and the instance lifetime
+ends. External storage is not released; its owner can then recycle or free it.
+Do not use or destroy an instance again after destruction; initialize a fresh
+instance before reusing external storage. Never initialize over a live instance.
+As before, same-instance destruction from a busy callback is ignored. Allocator
+callbacks must not reenter or destroy the object whose storage is being acquired
+or released. The tree and application context remain borrowed. Action payloads
+remain uninitialized until application code initializes them; trace sinks start
+unset in a fresh instance.
+
+The ownership tag is an unsigned char appended after the existing busy flag.
+On the tested x86-64 ABI it occupies existing padding (32-byte instance header
+without tracing, 48 bytes with tracing). Custom allocator instances have a
+separate fundamentally aligned prefix (32 bytes on this ABI). External and
+ordinary instances have no prefix. No new ownership checks occur in ticking or
+cancellation. Exact layout is ABI-dependent, and custom allocation adds prefix
+storage even if the supplied descriptor is the default adapter.
