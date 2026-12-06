@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include "breeze_allocator.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -82,6 +83,9 @@ const char* breeze_error_string(breeze_error_t error);
  * parameter objects are borrowed unless a _copy function is used.
  * Build does not consume the builder. */
 breeze_builder_t* breeze_builder_create(void);
+/* Copies a valid descriptor; NULL or incomplete descriptors are rejected.
+ * The allocator context must outlive the builder and its allocations. */
+breeze_builder_t* breeze_builder_create_with_allocator(const breeze_allocator_t* allocator);
 void breeze_builder_destroy(breeze_builder_t* builder);
 void breeze_builder_reset(breeze_builder_t* builder);
 breeze_error_t breeze_builder_get_error(const breeze_builder_t* builder);
@@ -162,6 +166,14 @@ bool breeze_builder_cooldown_time(
 bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* tree);
 bool breeze_builder_end(breeze_builder_t* builder);
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
+/* Independently selects the finalized definition allocator. The descriptor
+ * is copied; its context must outlive the tree. Invalid descriptors set a
+ * sticky INVALID_ARGUMENT error. Ordinary build uses the default allocator,
+ * even when the builder uses a custom allocator. */
+breeze_tree_t* breeze_builder_build_with_allocator(
+    breeze_builder_t* builder,
+    const breeze_allocator_t* allocator
+);
 
 void breeze_tree_destroy(breeze_tree_t* tree);
 size_t breeze_tree_get_node_count(const breeze_tree_t* tree);

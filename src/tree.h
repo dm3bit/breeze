@@ -123,12 +123,20 @@ struct breeze_tree {
     /* Total allocation, including ownership records and alignment padding. */
     size_t owned_parameters_size;
     breeze_tree_metadata_t* metadata;
+    breeze_allocator_t allocator;
 };
 
 breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);
 breeze_error_t breeze_tree_create(
     const breeze_node_t* nodes,
     size_t node_count,
+    breeze_tree_t** result
+);
+
+breeze_error_t breeze_tree_create_with_allocator(
+    const breeze_node_t* nodes,
+    size_t node_count,
+    const breeze_allocator_t* allocator,
     breeze_tree_t** result
 );
 

@@ -62,3 +62,5 @@ breeze_add_test(test_compose test_compose.c)
 breeze_add_test(test_compose_equivalence test_compose_equivalence.c)
 
 breeze_add_test(test_allocator test_allocator.c)
+
+breeze_add_test(test_builder_allocator test_builder_allocator.c)

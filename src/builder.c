@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "tree.h"
 #include "builder.h"
+#include "allocation.h"
 #include "breeze_inspect.h"
 
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* Open composites occupy a bounded construction stack. */
@@ -33,6 +33,7 @@ struct breeze_builder {
     builder_frame_t frames[BREEZE_MAX_TREE_DEPTH];
     size_t depth;
     breeze_error_t error;
+    breeze_allocator_t allocator;
 };
 
 bool breeze_builder_fail(breeze_builder_t* builder, breeze_error_t error)
@@ -75,7 +76,10 @@ static bool reserve_node(breeze_builder_t* builder)
         capacity *= 2u;
     }
 
-    breeze_node_t* nodes = realloc(builder->nodes, capacity * sizeof(*nodes));
+    breeze_node_t* nodes = breeze_resize(
+        &builder->allocator, builder->nodes,
+        builder->capacity * sizeof(*nodes), capacity * sizeof(*nodes)
+    );
 
     if (!nodes) {
         return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
@@ -134,10 +138,20 @@ static bool append(breeze_builder_t* builder, breeze_node_t node, bool open)
 
 breeze_builder_t* breeze_builder_create(void)
 {
-    breeze_builder_t* builder = malloc(sizeof(*builder));
+    const breeze_allocator_t allocator = breeze_allocator_default();
+    return breeze_builder_create_with_allocator(&allocator);
+}
+
+breeze_builder_t* breeze_builder_create_with_allocator(const breeze_allocator_t* allocator)
+{
+    if (!breeze_allocator_is_valid(allocator)) {
+        return NULL;
+    }
+    const breeze_allocator_t copy = *allocator;
+    breeze_builder_t* builder = breeze_allocate(&copy, sizeof(*builder));
 
     if (builder) {
-        *builder = (breeze_builder_t) {0};
+        *builder = (breeze_builder_t) {.allocator = copy};
     }
 
     return builder;
@@ -148,8 +162,8 @@ static void clear_owned(breeze_builder_t* builder)
     while (builder->owned) {
         owned_parameter_t* entry = builder->owned;
         builder->owned = entry->next;
-        free(entry->data);
-        free(entry);
+        breeze_deallocate(&builder->allocator, entry->data, entry->size);
+        breeze_deallocate(&builder->allocator, entry, sizeof(*entry));
     }
     builder->owned_size = 0;
 }
@@ -157,7 +171,10 @@ static void clear_owned(breeze_builder_t* builder)
 static void clear_metadata(breeze_builder_t* builder)
 {
     for (size_t i = 0; i < builder->metadata_count; ++i) {
-        free((void*)builder->metadata[i].name);
+        const char* name = builder->metadata[i].name;
+        if (name) {
+            breeze_deallocate(&builder->allocator, (void*)name, strlen(name) + 1u);
+        }
     }
     builder->metadata_count = 0;
 }
@@ -181,7 +198,10 @@ static breeze_node_metadata_t* metadata_entry(breeze_builder_t* builder)
         }
         capacity = capacity == 0 ? (limit < 16u ? limit : 16u) :
             (capacity > limit / 2u ? limit : capacity * 2u);
-        breeze_node_metadata_t* entries = realloc(builder->metadata, capacity * sizeof(*entries));
+        breeze_node_metadata_t* entries = breeze_resize(
+            &builder->allocator, builder->metadata,
+            builder->metadata_capacity * sizeof(*entries), capacity * sizeof(*entries)
+        );
         if (!entries) {
             breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
             return NULL;
@@ -224,13 +244,15 @@ bool breeze_builder_set_node_name(breeze_builder_t* builder, const char* name)
         if (length == SIZE_MAX) {
             return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
         }
-        copy = malloc(length + 1u);
+        copy = breeze_allocate(&builder->allocator, length + 1u);
         if (!copy) {
             return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
         }
         memcpy(copy, name, length + 1u);
     }
-    free((void*)entry->name);
+    if (entry->name) {
+        breeze_deallocate(&builder->allocator, (void*)entry->name, strlen(entry->name) + 1u);
+    }
     entry->name = copy;
     return true;
 }
@@ -280,7 +302,7 @@ static breeze_error_t copy_metadata_to_tree(const breeze_builder_t* builder, bre
     if (names_size > SIZE_MAX - base) {
         return BREEZE_ERROR_OVERFLOW;
     }
-    breeze_tree_metadata_t* metadata = malloc(base + names_size);
+    breeze_tree_metadata_t* metadata = breeze_allocate(&tree->allocator, base + names_size);
     if (!metadata) {
         return BREEZE_ERROR_OUT_OF_MEMORY;
     }
@@ -311,9 +333,12 @@ void breeze_builder_destroy(breeze_builder_t* builder)
     if (builder) {
         clear_owned(builder);
         clear_metadata(builder);
-        free(builder->metadata);
-        free(builder->nodes);
-        free(builder);
+        const breeze_allocator_t allocator = builder->allocator;
+        breeze_deallocate(&allocator, builder->metadata,
+            builder->metadata_capacity * sizeof(*builder->metadata));
+        breeze_deallocate(&allocator, builder->nodes,
+            builder->capacity * sizeof(*builder->nodes));
+        breeze_deallocate(&allocator, builder, sizeof(*builder));
     }
 }
 
@@ -405,13 +430,13 @@ static bool append_owned(
         return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
     }
     const size_t offset = builder->owned_size + padding;
-    owned_parameter_t* entry = malloc(sizeof(*entry));
+    owned_parameter_t* entry = breeze_allocate(&builder->allocator, sizeof(*entry));
     if (!entry) {
         return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
     }
-    entry->data = malloc(size);
+    entry->data = breeze_allocate(&builder->allocator, size);
     if (!entry->data) {
-        free(entry);
+        breeze_deallocate(&builder->allocator, entry, sizeof(*entry));
         return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
     }
     memcpy(entry->data, parameters, size);
@@ -422,8 +447,8 @@ static bool append_owned(
     }
     const size_t index = builder->count;
     if (!append(builder, node, false)) {
-        free(entry->data);
-        free(entry);
+        breeze_deallocate(&builder->allocator, entry->data, size);
+        breeze_deallocate(&builder->allocator, entry, sizeof(*entry));
         return false;
     }
     entry->index = index;
@@ -490,7 +515,7 @@ static breeze_error_t copy_owned_to_tree(const breeze_builder_t* builder, breeze
     }
     const size_t payload_offset = base + padding;
     const size_t size = payload_offset + builder->owned_size;
-    breeze_owned_parameters_t* owned = malloc(size);
+    breeze_owned_parameters_t* owned = breeze_allocate(&tree->allocator, size);
     if (!owned) {
         return BREEZE_ERROR_OUT_OF_MEMORY;
     }
@@ -740,7 +765,21 @@ bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* 
 
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
 {
+    const breeze_allocator_t allocator = breeze_allocator_default();
+    return breeze_builder_build_with_allocator(builder, &allocator);
+}
+
+breeze_tree_t* breeze_builder_build_with_allocator(
+    breeze_builder_t* builder,
+    const breeze_allocator_t* allocator
+)
+{
     if (!ready(builder)) {
+        return NULL;
+    }
+
+    if (!breeze_allocator_is_valid(allocator)) {
+        breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
         return NULL;
     }
 
@@ -750,7 +789,9 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
     }
 
     breeze_tree_t* tree = NULL;
-    const breeze_error_t error = breeze_tree_create(builder->nodes, builder->count, &tree);
+    const breeze_error_t error = breeze_tree_create_with_allocator(
+        builder->nodes, builder->count, allocator, &tree
+    );
 
     if (error != BREEZE_ERROR_NONE) {
         breeze_builder_fail(builder, error);

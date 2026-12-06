@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "tree.h"
 #include "state.h"
+#include "allocation.h"
 
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 static bool is_valid_composite_policy(breeze_composite_policy_t policy)
@@ -365,7 +365,7 @@ static breeze_error_t build_stateful_index(breeze_tree_t* tree)
     if (count > SIZE_MAX / sizeof(*tree->stateful_nodes)) {
         return BREEZE_ERROR_OVERFLOW;
     }
-    tree->stateful_nodes = malloc(count * sizeof(*tree->stateful_nodes));
+    tree->stateful_nodes = breeze_allocate(&tree->allocator, count * sizeof(*tree->stateful_nodes));
     if (!tree->stateful_nodes) {
         return BREEZE_ERROR_OUT_OF_MEMORY;
     }
@@ -384,10 +384,24 @@ breeze_error_t breeze_tree_create(
     breeze_tree_t** result
 )
 {
+    const breeze_allocator_t allocator = breeze_allocator_default();
+    return breeze_tree_create_with_allocator(nodes, node_count, &allocator, result);
+}
+
+breeze_error_t breeze_tree_create_with_allocator(
+    const breeze_node_t* nodes,
+    size_t node_count,
+    const breeze_allocator_t* allocator,
+    breeze_tree_t** result
+)
+{
     if (!result) {
         return BREEZE_ERROR_INVALID_ARGUMENT;
     }
     *result = NULL;
+    if (!breeze_allocator_is_valid(allocator)) {
+        return BREEZE_ERROR_INVALID_ARGUMENT;
+    }
     if (node_count > SIZE_MAX / sizeof(breeze_node_t)) {
         return BREEZE_ERROR_OVERFLOW;
     }
@@ -397,15 +411,17 @@ breeze_error_t breeze_tree_create(
         return error;
     }
 
-    breeze_tree_t* tree = malloc(sizeof(*tree));
+    const breeze_allocator_t copy = *allocator;
+    breeze_tree_t* tree = breeze_allocate(&copy, sizeof(*tree));
     if (!tree) {
         return BREEZE_ERROR_OUT_OF_MEMORY;
     }
 
     const size_t nodes_size = node_count * sizeof(breeze_node_t);
-    tree->nodes = malloc(nodes_size);
+    tree->allocator = copy;
+    tree->nodes = breeze_allocate(&copy, nodes_size);
     if (!tree->nodes) {
-        free(tree);
+        breeze_deallocate(&copy, tree, sizeof(*tree));
         return BREEZE_ERROR_OUT_OF_MEMORY;
     }
     memcpy(tree->nodes, nodes, nodes_size);
@@ -437,11 +453,15 @@ void breeze_tree_destroy(breeze_tree_t* tree)
     if (!tree) {
         return;
     }
-    free(tree->metadata);
-    free(tree->owned_parameters);
-    free(tree->stateful_nodes);
-    free(tree->nodes);
-    free(tree);
+    const breeze_allocator_t allocator = tree->allocator;
+    if (tree->metadata) {
+        breeze_deallocate(&allocator, tree->metadata, tree->metadata->size);
+    }
+    breeze_deallocate(&allocator, tree->owned_parameters, tree->owned_parameters_size);
+    breeze_deallocate(&allocator, tree->stateful_nodes,
+        tree->stateful_node_count * sizeof(*tree->stateful_nodes));
+    breeze_deallocate(&allocator, tree->nodes, tree->node_count * sizeof(*tree->nodes));
+    breeze_deallocate(&allocator, tree, sizeof(*tree));
 }
 
 size_t breeze_tree_get_node_count(const breeze_tree_t* tree)
