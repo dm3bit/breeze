@@ -75,3 +75,27 @@ The sweep is exhaustive for these fixtures, not for every possible allocation
 sequence or platform. Linker wrapping is excluded in LTO builds as before.
 
 No production implementation changes are required by this increment.
+
+## Differential execution verification (BT10.4)
+
+`test_compose_equivalence` compares a directly built named advanced guard with
+an independently assembled five-branch guard, copied again through a second
+composition generation. Source definitions are destroyed before destination
+finalization. Two deterministic 20-tick scenarios exercise successful and
+unsuccessful special-attack selection, patrol waits, retreat timeout, reactive
+preemption, cooldown retention and explicit resets.
+
+A separate Parallel ALL fixture compares two direct copies of a stateful
+CooldownTime/TimeoutTime/Repeat/Timeout branch with two composed copies over
+14 ticks, including terminal success, cooldown blocking, timeout, reset and
+invalid callback status recovery. It compares ordered application callback
+records, including clock reads, and checks cooldown history in both copies.
+
+Each pair compares definition topology, configuration, metadata, total instance
+state size, root status/error, semantic local-state snapshots, Parallel child
+caches and (when enabled) ordered trace events. Comparisons use meaningful
+fields, not raw struct bytes, padding or pointer addresses. Timed fields are
+compared only when meaningful under the inspection contract. The guard tests
+also compare application lifecycle counters and random draw counts. These are
+bounded deterministic differential tests, not exhaustive or independent proofs
+of interpreter correctness; both versions use the same runtime.
