@@ -2,6 +2,8 @@
 #include "runtime.h"
 #include "action.h"
 
+#include <math.h>
+
 /*
  * Keeping complex execution paths out of the dispatcher improves GCC
  * leaf and composite execution (BT7.1b–BT7.1e). Clang retains default
@@ -235,6 +237,73 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_repetition(
     return BREEZE_ERROR_NONE;
 }
 
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* node = &instance->tree->nodes[index];
+    breeze_timeout_state_t* state = breeze_instance_state(instance, node->state_offset);
+    breeze_status_t result;
+    const breeze_error_t error = tick_node(instance, index + 1u, &result);
+    if (error != BREEZE_ERROR_NONE) {
+        return error;
+    }
+
+    if (result != BREEZE_RUNNING) {
+        state->evaluated = 0;
+    } else if (++state->evaluated == node->data.timeout_ticks) {
+        state->evaluated = 0;
+        breeze_runtime_abort_subtree(instance, index + 1u);
+        result = BREEZE_FAILURE;
+    }
+    *status = result;
+    return BREEZE_ERROR_NONE;
+}
+
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* node = &instance->tree->nodes[index];
+    breeze_timeout_time_state_t* state = breeze_instance_state(instance, node->state_offset);
+    const double now = node->data.timeout_time.clock(
+        instance->context, node->data.timeout_time.parameters
+    );
+    if (!isfinite(now) || now < 0.0 || (state->active && now < state->previous)) {
+        const bool active = state->active;
+        *state = (breeze_timeout_time_state_t) {0};
+        if (active) {
+            breeze_runtime_abort_subtree(instance, index + 1u);
+        }
+        *status = BREEZE_FAILURE;
+        return BREEZE_ERROR_NONE;
+    }
+    if (!state->active) {
+        state->started = now;
+        state->previous = now;
+    }
+    if (now - state->started >= node->data.timeout_time.duration) {
+        const bool active = state->active;
+        *state = (breeze_timeout_time_state_t) {0};
+        if (active) {
+            breeze_runtime_abort_subtree(instance, index + 1u);
+        }
+        *status = BREEZE_FAILURE;
+        return BREEZE_ERROR_NONE;
+    }
+    state->active = true;
+    state->previous = now;
+    const breeze_error_t error = tick_node(instance, index + 1u, status);
+    if (error == BREEZE_ERROR_NONE && *status != BREEZE_RUNNING) {
+        *state = (breeze_timeout_time_state_t) {0};
+    }
+    return error;
+}
+
 static breeze_error_t tick_node(
     breeze_instance_t* instance,
     breeze_node_index_t index,
@@ -288,6 +357,12 @@ static breeze_error_t tick_node(
                 node->type == BREEZE_NODE_SUCCEEDER ? BREEZE_SUCCESS : BREEZE_FAILURE;
             return BREEZE_ERROR_NONE;
         }
+
+        case BREEZE_NODE_TIMEOUT:
+            return tick_timeout(instance, index, status);
+
+        case BREEZE_NODE_TIMEOUT_TIME:
+            return tick_timeout_time(instance, index, status);
 
         case BREEZE_NODE_REPEAT:
         case BREEZE_NODE_RETRY:

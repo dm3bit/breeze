@@ -43,3 +43,5 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang
     breeze_add_test(test_owned_oom test_owned_oom.c)
     target_link_options(test_owned_oom PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
 endif()
+
+breeze_add_test(test_timeout test_timeout.c)

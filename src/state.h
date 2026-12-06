@@ -16,6 +16,16 @@ typedef struct {
     size_t completed;
 } breeze_repetition_state_t;
 
+typedef struct {
+    size_t evaluated;
+} breeze_timeout_state_t;
+
+typedef struct {
+    double started;
+    double previous;
+    bool active;
+} breeze_timeout_time_state_t;
+
 /* One entry per direct child, in declaration order. */
 typedef enum {
     BREEZE_PARALLEL_CHILD_PENDING = 0,

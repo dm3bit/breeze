@@ -2,6 +2,7 @@
 #include "tree.h"
 #include "state.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -97,6 +98,20 @@ static breeze_error_t validate_node(
                 return BREEZE_ERROR_INVALID_STRUCTURE;
             }
             return BREEZE_ERROR_NONE;
+
+        case BREEZE_NODE_TIMEOUT:
+            if (node->data.timeout_ticks == 0) {
+                return BREEZE_ERROR_INVALID_ARGUMENT;
+            }
+            return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
+
+        case BREEZE_NODE_TIMEOUT_TIME:
+            if (!node->data.timeout_time.clock ||
+                !isfinite(node->data.timeout_time.duration) ||
+                node->data.timeout_time.duration < 0.0) {
+                return BREEZE_ERROR_INVALID_ARGUMENT;
+            }
+            return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
 
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER:
@@ -267,6 +282,22 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
                 if (!reserve_state(&cursor, &alignment,
                         sizeof(breeze_repetition_state_t),
                         _Alignof(breeze_repetition_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+
+            case BREEZE_NODE_TIMEOUT:
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_timeout_state_t),
+                        _Alignof(breeze_timeout_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+
+            case BREEZE_NODE_TIMEOUT_TIME:
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_timeout_time_state_t),
+                        _Alignof(breeze_timeout_time_state_t), &node->state_offset)) {
                     return BREEZE_ERROR_OVERFLOW;
                 }
                 break;

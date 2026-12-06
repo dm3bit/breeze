@@ -22,13 +22,16 @@ typedef enum {
     BREEZE_NODE_FAILER,
     BREEZE_NODE_REPEAT,
     BREEZE_NODE_RETRY,
+    BREEZE_NODE_TIMEOUT,
+    BREEZE_NODE_TIMEOUT_TIME,
 } breeze_node_type_t;
 
 static inline bool breeze_node_is_decorator(breeze_node_type_t type)
 {
     return type == BREEZE_NODE_INVERTER || type == BREEZE_NODE_SUCCEEDER ||
            type == BREEZE_NODE_FAILER || type == BREEZE_NODE_REPEAT ||
-           type == BREEZE_NODE_RETRY;
+           type == BREEZE_NODE_RETRY || type == BREEZE_NODE_TIMEOUT ||
+           type == BREEZE_NODE_TIMEOUT_TIME;
 }
 
 typedef struct {
@@ -60,6 +63,12 @@ typedef struct {
         breeze_composite_definition_t composite;
         breeze_parallel_definition_t parallel;
         size_t repetition_limit;
+        size_t timeout_ticks;
+        struct {
+            double duration;
+            breeze_clock_fn clock;
+            const void* parameters;
+        } timeout_time;
     } data;
 } breeze_node_t;
 

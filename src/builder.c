@@ -2,6 +2,7 @@
 #include "tree.h"
 #include "builder.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -400,6 +401,33 @@ bool breeze_builder_repeat(breeze_builder_t* builder, size_t count)
 bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts)
 {
     return repetition(builder, BREEZE_NODE_RETRY, attempts);
+}
+
+bool breeze_builder_timeout(breeze_builder_t* builder, size_t ticks)
+{
+    if (ticks == 0) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_TIMEOUT,
+        .data.timeout_ticks = ticks,
+    }, true);
+}
+
+bool breeze_builder_timeout_time(
+    breeze_builder_t* builder,
+    double duration,
+    breeze_clock_fn clock,
+    const void* parameters
+)
+{
+    if (!clock || !isfinite(duration) || duration < 0.0) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_TIMEOUT_TIME,
+        .data.timeout_time = {duration, clock, parameters},
+    }, true);
 }
 
 bool breeze_builder_end(breeze_builder_t* builder)

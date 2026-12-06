@@ -33,6 +33,14 @@ static inline void abort_node(breeze_instance_t* instance, const breeze_node_t* 
             ((breeze_repetition_state_t*)state)->completed = 0;
             break;
 
+        case BREEZE_NODE_TIMEOUT:
+            *(breeze_timeout_state_t*)state = (breeze_timeout_state_t) {0};
+            break;
+
+        case BREEZE_NODE_TIMEOUT_TIME:
+            *(breeze_timeout_time_state_t*)state = (breeze_timeout_time_state_t) {0};
+            break;
+
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER:
         case BREEZE_NODE_CONDITION:

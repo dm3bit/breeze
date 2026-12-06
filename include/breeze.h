@@ -53,6 +53,8 @@ typedef enum {
     BREEZE_ERROR_BUSY,
 } breeze_error_t;
 
+/* Application-controlled simulation clock, in seconds. */
+typedef double (*breeze_clock_fn)(void* context, const void* parameters);
 typedef bool (*breeze_condition_fn)(void* context, const void* parameters);
 typedef void (*breeze_action_enter_fn)(void* context, const void* parameters, void* state);
 typedef breeze_status_t (*breeze_action_tick_fn)(void* context, const void* parameters, void* state);
@@ -112,6 +114,19 @@ bool breeze_builder_failer(breeze_builder_t* builder);
  * progress on terminal result or abort. */
 bool breeze_builder_repeat(breeze_builder_t* builder, size_t count);
 bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts);
+/* Positive evaluation budget. The final allowed child evaluation may finish
+ * normally; if still RUNNING, cancel the child and return FAILURE immediately. */
+bool breeze_builder_timeout(breeze_builder_t* builder, size_t ticks);
+/* Finite nonnegative duration, sampled before each child evaluation. At or
+ * beyond the deadline, or on invalid/backwards time, cancel and fail without
+ * evaluating the child. Zero duration never activates the child. Clock
+ * parameters are borrowed; the configuration values are stored by value. */
+bool breeze_builder_timeout_time(
+    breeze_builder_t* builder,
+    double duration,
+    breeze_clock_fn clock,
+    const void* parameters
+);
 bool breeze_builder_end(breeze_builder_t* builder);
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
 

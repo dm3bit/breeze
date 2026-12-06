@@ -11,7 +11,7 @@ extern "C" {
 
 /* Providers receive the instance context and borrowed provider parameters.
  * Time is finite, nonnegative, nondecreasing simulation seconds. */
-typedef double (*breeze_std_clock_fn)(void* context, const void* parameters);
+typedef breeze_clock_fn breeze_std_clock_fn;
 typedef uint32_t (*breeze_std_random_fn)(void* context, const void* parameters);
 
 typedef struct {
