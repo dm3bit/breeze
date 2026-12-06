@@ -21,6 +21,7 @@ option(BREEZE_BUILD_TESTS "Build unit tests" ${BREEZE_STANDALONE})
 option(BREEZE_BUILD_BENCHMARKS "Build benchmarks" OFF)
 option(BREEZE_BUILD_EXAMPLES "Build examples" OFF)
 option(BREEZE_ENABLE_SANITIZERS "Enable sanitizers" OFF)
+option(BREEZE_ENABLE_TRACE "Enable execution tracing" OFF)
 option(BREEZE_ENABLE_LTO "Enable link-time optimization" OFF)
 
 # Compiler configuration for first-party targets.
@@ -48,6 +49,7 @@ add_library(breeze STATIC
     src/cancel.c
     src/std.c
     src/inspect.c
+    src/trace.c
 )
 
 add_library(breeze::breeze ALIAS breeze)
@@ -63,6 +65,10 @@ target_include_directories(breeze
 )
 
 breeze_configure_target(breeze)
+
+if(BREEZE_ENABLE_TRACE)
+    target_compile_definitions(breeze PUBLIC BREEZE_ENABLE_TRACE=1)
+endif()
 
 # Sanitizers.
 if(BREEZE_ENABLE_SANITIZERS)

@@ -29,6 +29,8 @@ static breeze_error_t tick_action(
 
     if (!state->active) {
         state->active = true;
+        BREEZE_TRACE(instance, .kind = BREEZE_TRACE_ACTION_ENTER,
+            .index = (size_t)(node - instance->tree->nodes));
 
         if (desc->enter) {
             desc->enter(instance->context, desc->parameters, user_state);
@@ -413,7 +415,11 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_extended_decorator(
     }
 }
 
+#ifdef BREEZE_ENABLE_TRACE
+static breeze_error_t tick_node_impl(
+#else
 static breeze_error_t tick_node(
+#endif
     breeze_instance_t* instance,
     breeze_node_index_t index,
     breeze_status_t* status
@@ -496,6 +502,21 @@ static breeze_error_t tick_node(
     }
 }
 
+#ifdef BREEZE_ENABLE_TRACE
+static breeze_error_t tick_node(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_NODE_ENTER, .index = index);
+    const breeze_error_t error = tick_node_impl(instance, index, status);
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_NODE_RESULT, .index = index,
+        .error = error, .status = error == BREEZE_ERROR_NONE ? *status : BREEZE_FAILURE);
+    return error;
+}
+#endif
+
 breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
 {
     if (!instance || !status) {
@@ -507,6 +528,7 @@ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
     }
 
     instance->busy = true;
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_TICK_BEGIN, .index = BREEZE_TRACE_NO_NODE);
     breeze_status_t result;
     const breeze_error_t error = tick_node(instance, 0, &result);
 
@@ -516,6 +538,8 @@ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
         breeze_runtime_reset(instance);
     }
 
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_TICK_END, .index = BREEZE_TRACE_NO_NODE,
+        .error = error, .status = error == BREEZE_ERROR_NONE ? result : BREEZE_FAILURE);
     instance->busy = false;
     return error;
 }

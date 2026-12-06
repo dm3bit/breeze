@@ -29,6 +29,8 @@ const char* breeze_error_string(breeze_error_t error)
             return "Invalid callback status";
         case BREEZE_ERROR_BUSY:
             return "Instance is busy";
+        case BREEZE_ERROR_UNSUPPORTED_FEATURE:
+            return "Unsupported feature";
         default:
             return "Unknown error";
     }

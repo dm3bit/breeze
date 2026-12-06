@@ -3,6 +3,7 @@
 #define BREEZE_ACTION_H
 
 #include "instance.h"
+#include "trace.h"
 
 /* Shared action completion logic; keep state transition before the callback. */
 static void finish_action(
@@ -25,6 +26,8 @@ static void finish_action(
             reason
         );
     }
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_ACTION_EXIT,
+        .index = (size_t)(node - instance->tree->nodes), .reason = reason);
 }
 
 #endif /* BREEZE_ACTION_H */

@@ -52,3 +52,5 @@ breeze_add_test(test_unbounded_repetition test_unbounded_repetition.c)
 breeze_add_test(test_inspect test_inspect.c)
 
 breeze_add_test(test_instance_inspect test_instance_inspect.c)
+
+breeze_add_test(test_trace test_trace.c)

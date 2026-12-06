@@ -51,6 +51,7 @@ typedef enum {
     BREEZE_ERROR_UNSUPPORTED_NODE,
     BREEZE_ERROR_INVALID_STATUS,
     BREEZE_ERROR_BUSY,
+    BREEZE_ERROR_UNSUPPORTED_FEATURE,
 } breeze_error_t;
 
 /* Application-controlled simulation clock, in seconds. */

@@ -132,11 +132,13 @@ void breeze_runtime_abort_subtree(
     breeze_node_index_t root
 )
 {
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_SUBTREE_ABORT, .index = root);
     abort_range(instance, root, false);
 }
 
 void breeze_runtime_reset(breeze_instance_t* instance)
 {
+    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_INSTANCE_RESET, .index = BREEZE_TRACE_NO_NODE);
     abort_range(instance, 0, true);
 }
 
