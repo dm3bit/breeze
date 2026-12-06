@@ -135,6 +135,8 @@ static void test_initial_state(void)
             case BREEZE_NODE_RETRY:
             case BREEZE_NODE_TIMEOUT:
             case BREEZE_NODE_TIMEOUT_TIME:
+            case BREEZE_NODE_COOLDOWN:
+            case BREEZE_NODE_COOLDOWN_TIME:
             case BREEZE_NODE_SUCCEEDER:
             case BREEZE_NODE_FAILER:
                 TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
@@ -185,6 +187,8 @@ static void test_alignment_and_inline_storage(void)
             case BREEZE_NODE_RETRY:
             case BREEZE_NODE_TIMEOUT:
             case BREEZE_NODE_TIMEOUT_TIME:
+            case BREEZE_NODE_COOLDOWN:
+            case BREEZE_NODE_COOLDOWN_TIME:
             case BREEZE_NODE_SUCCEEDER:
             case BREEZE_NODE_FAILER:
                 TEST_ASSERT_TRUE(false); /* Not present in this fixture. */

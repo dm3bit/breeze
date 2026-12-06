@@ -45,3 +45,4 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang
 endif()
 
 breeze_add_test(test_timeout test_timeout.c)
+breeze_add_test(test_cooldown test_cooldown.c)

@@ -26,6 +26,17 @@ typedef struct {
     bool active;
 } breeze_timeout_time_state_t;
 
+typedef struct {
+    size_t remaining;
+} breeze_cooldown_state_t;
+
+typedef struct {
+    double started;
+    double previous;
+    bool running;
+    bool cooling;
+} breeze_cooldown_time_state_t;
+
 /* One entry per direct child, in declaration order. */
 typedef enum {
     BREEZE_PARALLEL_CHILD_PENDING = 0,

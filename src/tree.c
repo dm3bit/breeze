@@ -113,6 +113,17 @@ static breeze_error_t validate_node(
             }
             return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
 
+        case BREEZE_NODE_COOLDOWN:
+            return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
+
+        case BREEZE_NODE_COOLDOWN_TIME:
+            if (!node->data.cooldown_time.clock ||
+                !isfinite(node->data.cooldown_time.duration) ||
+                node->data.cooldown_time.duration < 0.0) {
+                return BREEZE_ERROR_INVALID_ARGUMENT;
+            }
+            return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
+
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER:
         case BREEZE_NODE_INVERTER:
@@ -298,6 +309,22 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
                 if (!reserve_state(&cursor, &alignment,
                         sizeof(breeze_timeout_time_state_t),
                         _Alignof(breeze_timeout_time_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+
+            case BREEZE_NODE_COOLDOWN:
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_cooldown_state_t),
+                        _Alignof(breeze_cooldown_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+
+            case BREEZE_NODE_COOLDOWN_TIME:
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_cooldown_time_state_t),
+                        _Alignof(breeze_cooldown_time_state_t), &node->state_offset)) {
                     return BREEZE_ERROR_OVERFLOW;
                 }
                 break;

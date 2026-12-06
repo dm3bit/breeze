@@ -43,6 +43,14 @@ static inline void initialize_node(breeze_instance_t* instance, const breeze_nod
             *(breeze_timeout_time_state_t*)state = (breeze_timeout_time_state_t) {0};
             break;
 
+        case BREEZE_NODE_COOLDOWN:
+            *(breeze_cooldown_state_t*)state = (breeze_cooldown_state_t) {0};
+            break;
+
+        case BREEZE_NODE_COOLDOWN_TIME:
+            *(breeze_cooldown_time_state_t*)state = (breeze_cooldown_time_state_t) {0};
+            break;
+
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER:
         case BREEZE_NODE_CONDITION:

@@ -127,6 +127,22 @@ bool breeze_builder_timeout_time(
     breeze_clock_fn clock,
     const void* parameters
 );
+/* After child SUCCESS, reject the next ticks evaluations of this decorator.
+ * Zero disables the delay. Failure and interruption do not start cooldown.
+ * Completed cooldown history survives internal subtree interruption and is
+ * cleared by explicit instance abort and runtime error recovery. */
+bool breeze_builder_cooldown(breeze_builder_t* builder, size_t ticks);
+/* After child SUCCESS, reject evaluations until duration seconds have elapsed
+ * from the clock sample taken before that successful evaluation. Duration must
+ * be finite and nonnegative. Clock parameters are borrowed. Invalid/backwards
+ * samples fail closed. Subtree interruption preserves completed cooldowns;
+ * explicit instance abort and runtime error recovery clear them. */
+bool breeze_builder_cooldown_time(
+    breeze_builder_t* builder,
+    double duration,
+    breeze_clock_fn clock,
+    const void* parameters
+);
 bool breeze_builder_end(breeze_builder_t* builder);
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
 
@@ -143,7 +159,8 @@ breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* conte
  * A call from a callback on the same busy instance is ignored. */
 void breeze_instance_destroy(breeze_instance_t* instance);
 /* Evaluates from the root. On error, *status is unchanged.
- * Invalid callback status aborts active actions and resets execution progress.
+ * Invalid callback status aborts active actions and resets execution progress
+ * and cooldown history.
  * Supports all declared node types. Parallel visits pending and running
  * children once per tick in declaration order, caching terminal results.
  * ALL fails on the first failure and succeeds when all children succeed.
@@ -157,7 +174,8 @@ void breeze_instance_destroy(breeze_instance_t* instance);
  * Callbacks must return normally; concurrent access to one instance requires
  * external synchronization. */
 breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status);
-/* Synchronously aborts active actions and resets execution progress.
+/* Synchronously aborts active actions and resets execution progress and
+ * cooldown history.
  * NULL is invalid; an inactive instance may be aborted repeatedly. */
 breeze_error_t breeze_instance_abort(breeze_instance_t* instance);
 const breeze_tree_t* breeze_instance_get_tree(const breeze_instance_t* instance);

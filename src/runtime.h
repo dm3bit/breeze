@@ -10,4 +10,7 @@ void breeze_runtime_abort_subtree(
     breeze_node_index_t root
 );
 
+/* Full reset (including history), for explicit abort and error recovery. */
+void breeze_runtime_reset(breeze_instance_t* instance);
+
 #endif /* BREEZE_RUNTIME_H */

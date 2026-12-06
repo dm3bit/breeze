@@ -430,6 +430,30 @@ bool breeze_builder_timeout_time(
     }, true);
 }
 
+bool breeze_builder_cooldown(breeze_builder_t* builder, size_t ticks)
+{
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_COOLDOWN,
+        .data.cooldown_ticks = ticks,
+    }, true);
+}
+
+bool breeze_builder_cooldown_time(
+    breeze_builder_t* builder,
+    double duration,
+    breeze_clock_fn clock,
+    const void* parameters
+)
+{
+    if (!clock || !isfinite(duration) || duration < 0.0) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_COOLDOWN_TIME,
+        .data.cooldown_time = {duration, clock, parameters},
+    }, true);
+}
+
 bool breeze_builder_end(breeze_builder_t* builder)
 {
     if (!ready(builder)) {

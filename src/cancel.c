@@ -2,7 +2,9 @@
 #include "runtime.h"
 #include "action.h"
 
-static inline void abort_node(breeze_instance_t* instance, const breeze_node_t* node)
+static inline void abort_node(
+    breeze_instance_t* instance, const breeze_node_t* node, bool reset_history
+)
 {
     void* state = breeze_instance_state(instance, node->state_offset);
 
@@ -41,6 +43,20 @@ static inline void abort_node(breeze_instance_t* instance, const breeze_node_t* 
             *(breeze_timeout_time_state_t*)state = (breeze_timeout_time_state_t) {0};
             break;
 
+        case BREEZE_NODE_COOLDOWN:
+            if (reset_history) {
+                *(breeze_cooldown_state_t*)state = (breeze_cooldown_state_t) {0};
+            }
+            break;
+
+        case BREEZE_NODE_COOLDOWN_TIME: {
+            breeze_cooldown_time_state_t* cooldown = state;
+            if (reset_history || !cooldown->cooling) {
+                *cooldown = (breeze_cooldown_time_state_t) {0};
+            }
+            break;
+        }
+
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER:
         case BREEZE_NODE_CONDITION:
@@ -65,9 +81,10 @@ static size_t stateful_lower_bound(const breeze_tree_t* tree, breeze_node_index_
     return first;
 }
 
-void breeze_runtime_abort_subtree(
+static void abort_range(
     breeze_instance_t* instance,
-    breeze_node_index_t root
+    breeze_node_index_t root,
+    bool reset_history
 )
 {
     const breeze_tree_t* tree = instance->tree;
@@ -93,7 +110,7 @@ void breeze_runtime_abort_subtree(
 
     if (dense) {
         for (breeze_node_index_t i = root; i < end; ++i) {
-            abort_node(instance, &nodes[i]);
+            abort_node(instance, &nodes[i], reset_history);
         }
         return;
     }
@@ -103,8 +120,21 @@ void breeze_runtime_abort_subtree(
         if (index >= end) {
             break;
         }
-        abort_node(instance, &nodes[index]);
+        abort_node(instance, &nodes[index], reset_history);
     }
+}
+
+void breeze_runtime_abort_subtree(
+    breeze_instance_t* instance,
+    breeze_node_index_t root
+)
+{
+    abort_range(instance, root, false);
+}
+
+void breeze_runtime_reset(breeze_instance_t* instance)
+{
+    abort_range(instance, 0, true);
 }
 
 breeze_error_t breeze_instance_abort(breeze_instance_t* instance)
@@ -118,7 +148,7 @@ breeze_error_t breeze_instance_abort(breeze_instance_t* instance)
     }
 
     instance->busy = true;
-    breeze_runtime_abort_subtree(instance, 0);
+    breeze_runtime_reset(instance);
     instance->busy = false;
     return BREEZE_ERROR_NONE;
 }

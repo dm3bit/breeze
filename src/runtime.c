@@ -304,6 +304,70 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
     return error;
 }
 
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* node = &instance->tree->nodes[index];
+    breeze_cooldown_state_t* state = breeze_instance_state(instance, node->state_offset);
+    if (state->remaining != 0) {
+        --state->remaining;
+        *status = BREEZE_FAILURE;
+        return BREEZE_ERROR_NONE;
+    }
+    const breeze_error_t error = tick_node(instance, index + 1u, status);
+    if (error == BREEZE_ERROR_NONE && *status == BREEZE_SUCCESS) {
+        state->remaining = node->data.cooldown_ticks;
+    }
+    return error;
+}
+
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown_time(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* node = &instance->tree->nodes[index];
+    breeze_cooldown_time_state_t* state = breeze_instance_state(instance, node->state_offset);
+    const double now = node->data.cooldown_time.clock(
+        instance->context, node->data.cooldown_time.parameters
+    );
+    if (!isfinite(now) || now < 0.0 ||
+        ((state->running || state->cooling) && now < state->previous)) {
+        /* Fail closed: a broken clock cannot bypass a completed cooldown. */
+        if (state->running) {
+            *state = (breeze_cooldown_time_state_t) {0};
+            breeze_runtime_abort_subtree(instance, index + 1u);
+        }
+        *status = BREEZE_FAILURE;
+        return BREEZE_ERROR_NONE;
+    }
+    if (state->cooling) {
+        state->previous = now;
+        if (now - state->started < node->data.cooldown_time.duration) {
+            *status = BREEZE_FAILURE;
+            return BREEZE_ERROR_NONE;
+        }
+        *state = (breeze_cooldown_time_state_t) {0};
+    }
+    const breeze_error_t error = tick_node(instance, index + 1u, status);
+    if (error != BREEZE_ERROR_NONE) {
+        return error;
+    }
+    state->previous = now;
+    state->running = *status == BREEZE_RUNNING;
+    if (*status == BREEZE_SUCCESS && node->data.cooldown_time.duration > 0.0) {
+        state->started = now;
+        state->cooling = true;
+    } else if (!state->running) {
+        *state = (breeze_cooldown_time_state_t) {0};
+    }
+    return BREEZE_ERROR_NONE;
+}
+
 static breeze_error_t tick_node(
     breeze_instance_t* instance,
     breeze_node_index_t index,
@@ -364,6 +428,12 @@ static breeze_error_t tick_node(
         case BREEZE_NODE_TIMEOUT_TIME:
             return tick_timeout_time(instance, index, status);
 
+        case BREEZE_NODE_COOLDOWN:
+            return tick_cooldown(instance, index, status);
+
+        case BREEZE_NODE_COOLDOWN_TIME:
+            return tick_cooldown_time(instance, index, status);
+
         case BREEZE_NODE_REPEAT:
         case BREEZE_NODE_RETRY:
             return tick_repetition(instance, index, status);
@@ -409,7 +479,7 @@ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
     if (error == BREEZE_ERROR_NONE) {
         *status = result;
     } else {
-        breeze_runtime_abort_subtree(instance, 0);
+        breeze_runtime_reset(instance);
     }
 
     instance->busy = false;
