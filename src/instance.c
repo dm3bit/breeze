@@ -3,47 +3,57 @@
 
 #include <stdlib.h>
 
+static inline void initialize_node(breeze_instance_t* instance, const breeze_node_t* node)
+{
+    void* state = breeze_instance_state(instance, node->state_offset);
+
+    switch (node->type) {
+        case BREEZE_NODE_ACTION:
+            *(breeze_action_state_t*)state = (breeze_action_state_t) {
+                .active = false,
+            };
+            break;
+
+        case BREEZE_NODE_SEQUENCE:
+        case BREEZE_NODE_SELECTOR:
+            *(breeze_composite_state_t*)state = (breeze_composite_state_t) {
+                .running_child = BREEZE_INVALID_NODE_INDEX,
+            };
+            break;
+
+        case BREEZE_NODE_PARALLEL: {
+            breeze_parallel_child_state_t* children = state;
+
+            for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
+                children[j] = BREEZE_PARALLEL_CHILD_PENDING;
+            }
+            break;
+        }
+
+        case BREEZE_NODE_REPEAT:
+        case BREEZE_NODE_RETRY:
+            *(breeze_repetition_state_t*)state = (breeze_repetition_state_t) {0};
+            break;
+
+        case BREEZE_NODE_SUCCEEDER:
+        case BREEZE_NODE_FAILER:
+        case BREEZE_NODE_CONDITION:
+        case BREEZE_NODE_INVERTER:
+            break;
+    }
+}
+
 static void initialize_state(breeze_instance_t* instance)
 {
     const breeze_tree_t* tree = instance->tree;
-
-    for (size_t i = 0; i < tree->node_count; ++i) {
-        const breeze_node_t* node = &tree->nodes[i];
-        void* state = breeze_instance_state(instance, node->state_offset);
-
-        switch (node->type) {
-            case BREEZE_NODE_ACTION:
-                *(breeze_action_state_t*)state = (breeze_action_state_t) {
-                    .active = false,
-                };
-                break;
-
-            case BREEZE_NODE_SEQUENCE:
-            case BREEZE_NODE_SELECTOR:
-                *(breeze_composite_state_t*)state = (breeze_composite_state_t) {
-                    .running_child = BREEZE_INVALID_NODE_INDEX,
-                };
-                break;
-
-            case BREEZE_NODE_PARALLEL: {
-                breeze_parallel_child_state_t* children = state;
-
-                for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
-                    children[j] = BREEZE_PARALLEL_CHILD_PENDING;
-                }
-                break;
-            }
-
-            case BREEZE_NODE_REPEAT:
-            case BREEZE_NODE_RETRY:
-                *(breeze_repetition_state_t*)state = (breeze_repetition_state_t) {0};
-                break;
-
-            case BREEZE_NODE_SUCCEEDER:
-            case BREEZE_NODE_FAILER:
-            case BREEZE_NODE_CONDITION:
-            case BREEZE_NODE_INVERTER:
-                break;
+    if (tree->stateful_nodes) {
+        for (size_t i = 0; i < tree->stateful_node_count; ++i) {
+            initialize_node(instance, &tree->nodes[tree->stateful_nodes[i]]);
+        }
+    } else {
+        /* Empty index or implicit dense index. */
+        for (size_t i = 0; i < tree->stateful_node_count; ++i) {
+            initialize_node(instance, &tree->nodes[i]);
         }
     }
 }

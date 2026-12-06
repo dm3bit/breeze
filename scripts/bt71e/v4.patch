@@ -1,0 +1,11 @@
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -72,7 +72,7 @@
+     breeze_status_t* status
+ );
+ 
+-static breeze_error_t tick_memory_composite(
++static __attribute__((noinline)) breeze_error_t tick_memory_composite(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t continue_status,

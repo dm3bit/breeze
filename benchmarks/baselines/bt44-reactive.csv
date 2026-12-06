@@ -1,0 +1,8 @@
+name, mean (ns), stddev (%), confidence (%)
+reactive.sequence_8, 122006, 18.994377, 2.322092,
+reactive.sequence_64, 770637, 2.688929, 0.614644,
+reactive.selector_8, 119264, 7.747732, 0.892556,
+reactive.selector_64, 800053, 9.665807, 2.175446,
+reactive.resume_after_64, 836358, 2.223456, 0.522858,
+reactive.nested_16, 274327, 9.064198, 1.208985,
+reactive.memory_resume_after_64, 38770, 6.460190, 0.744228,

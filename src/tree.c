@@ -207,6 +207,7 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
 {
     size_t cursor = 0;
     size_t alignment = 1;
+    size_t stateful_count = 0;
 
     for (size_t i = 0; i < tree->node_count; ++i) {
         breeze_node_t* node = &tree->nodes[i];
@@ -279,10 +280,37 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
             default:
                 return BREEZE_ERROR_INVALID_ARGUMENT;
         }
+        if (node->state_offset != BREEZE_INVALID_STATE_OFFSET) {
+            ++stateful_count;
+        }
     }
 
+    tree->stateful_node_count = stateful_count;
     tree->instance_memory_size = cursor;
     tree->instance_memory_alignment = alignment;
+    return BREEZE_ERROR_NONE;
+}
+
+/* Build the sparse index only after all state offsets have been assigned. */
+static breeze_error_t build_stateful_index(breeze_tree_t* tree)
+{
+    const size_t count = tree->stateful_node_count;
+    if (count == 0 || count == tree->node_count) {
+        return BREEZE_ERROR_NONE;
+    }
+    if (count > SIZE_MAX / sizeof(*tree->stateful_nodes)) {
+        return BREEZE_ERROR_OVERFLOW;
+    }
+    tree->stateful_nodes = malloc(count * sizeof(*tree->stateful_nodes));
+    if (!tree->stateful_nodes) {
+        return BREEZE_ERROR_OUT_OF_MEMORY;
+    }
+    size_t next = 0;
+    for (size_t i = 0; i < tree->node_count; ++i) {
+        if (tree->nodes[i].state_offset != BREEZE_INVALID_STATE_OFFSET) {
+            tree->stateful_nodes[next++] = (breeze_node_index_t)i;
+        }
+    }
     return BREEZE_ERROR_NONE;
 }
 
@@ -318,11 +346,19 @@ breeze_error_t breeze_tree_create(
     }
     memcpy(tree->nodes, nodes, nodes_size);
     tree->node_count = node_count;
+    tree->stateful_nodes = NULL;
+    tree->stateful_node_count = 0;
 
     const breeze_error_t layout_error = calculate_state_layout(tree);
     if (layout_error != BREEZE_ERROR_NONE) {
         breeze_tree_destroy(tree);
         return layout_error;
+    }
+
+    const breeze_error_t index_error = build_stateful_index(tree);
+    if (index_error != BREEZE_ERROR_NONE) {
+        breeze_tree_destroy(tree);
+        return index_error;
     }
 
     *result = tree;
@@ -334,6 +370,7 @@ void breeze_tree_destroy(breeze_tree_t* tree)
     if (!tree) {
         return;
     }
+    free(tree->stateful_nodes);
     free(tree->nodes);
     free(tree);
 }

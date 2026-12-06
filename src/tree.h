@@ -68,6 +68,11 @@ struct breeze_tree {
     size_t node_count;
     size_t instance_memory_size;
     size_t instance_memory_alignment;
+
+    /* NULL for wholly stateless or wholly stateful trees. In the latter
+     * case the index is implicit: 0, 1, ..., node_count - 1. */
+    breeze_node_index_t* stateful_nodes;
+    size_t stateful_node_count;
 };
 
 breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);

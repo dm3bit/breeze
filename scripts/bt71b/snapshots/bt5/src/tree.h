@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT
+#ifndef BREEZE_TREE_H
+#define BREEZE_TREE_H
+
+#include <stdint.h>
+#include "breeze.h"
+
+#define BREEZE_INVALID_NODE_INDEX UINT32_MAX
+#define BREEZE_INVALID_STATE_OFFSET SIZE_MAX
+#define BREEZE_MAX_TREE_DEPTH 128u
+
+typedef uint32_t breeze_node_index_t;
+
+typedef enum {
+    BREEZE_NODE_ACTION = 0,
+    BREEZE_NODE_CONDITION,
+    BREEZE_NODE_SEQUENCE,
+    BREEZE_NODE_SELECTOR,
+    BREEZE_NODE_PARALLEL,
+    BREEZE_NODE_INVERTER,
+    BREEZE_NODE_SUCCEEDER,
+    BREEZE_NODE_FAILER,
+    BREEZE_NODE_REPEAT,
+    BREEZE_NODE_RETRY,
+} breeze_node_type_t;
+
+static inline bool breeze_node_is_decorator(breeze_node_type_t type)
+{
+    return type == BREEZE_NODE_INVERTER || type == BREEZE_NODE_SUCCEEDER ||
+           type == BREEZE_NODE_FAILER || type == BREEZE_NODE_REPEAT ||
+           type == BREEZE_NODE_RETRY;
+}
+
+typedef struct {
+    breeze_action_desc_t desc;
+    size_t user_state_offset;
+} breeze_action_definition_t;
+
+typedef struct {
+    breeze_condition_fn callback;
+    const void* parameters;
+} breeze_condition_definition_t;
+
+typedef struct {
+    breeze_composite_policy_t policy;
+} breeze_composite_definition_t;
+
+typedef struct {
+    breeze_parallel_policy_t policy;
+    uint32_t child_count;
+} breeze_parallel_definition_t;
+
+typedef struct {
+    breeze_node_type_t type;
+    breeze_node_index_t subtree_end;
+    size_t state_offset;
+    union {
+        breeze_action_definition_t action;
+        breeze_condition_definition_t condition;
+        breeze_composite_definition_t composite;
+        breeze_parallel_definition_t parallel;
+        size_t repetition_limit;
+    } data;
+} breeze_node_t;
+
+struct breeze_tree {
+    breeze_node_t* nodes;
+    size_t node_count;
+    size_t instance_memory_size;
+    size_t instance_memory_alignment;
+};
+
+breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);
+breeze_error_t breeze_tree_create(
+    const breeze_node_t* nodes,
+    size_t node_count,
+    breeze_tree_t** result
+);
+
+#endif /* BREEZE_TREE_H */

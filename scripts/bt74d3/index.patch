@@ -1,0 +1,537 @@
+diff --git a/benchmarks/bench_alloc.c b/benchmarks/bench_alloc.c
+index b183172..b107c15 100644
+--- a/benchmarks/bench_alloc.c
++++ b/benchmarks/bench_alloc.c
+@@ -157,7 +157,8 @@ int main(int argc, char** argv)
+     printf("mode,workload,count,nodes,state_bytes,header_bytes,padding_bytes,requested_bytes,tree_requested_bytes\n");
+     printf("%s,%s,%zu,%zu,%zu,%zu,%zu,%zu,%zu\n", mode, kind, count, tree->node_count,
+         tree->instance_memory_size, sizeof(breeze_instance_t), padding, requested,
+-        sizeof(*tree) + tree->node_count * sizeof(breeze_node_t));
++        sizeof(*tree) + tree->node_count * sizeof(breeze_node_t) +
++        (tree->stateful_nodes ? tree->stateful_node_count * sizeof(breeze_node_index_t) : 0));
+     if (strcmp(mode, "footprint") == 0) {
+         const long before = rss_kib();
+         create_population(items, count, tree);
+diff --git a/src/instance.c b/src/instance.c
+index 322c2d8..f5c4049 100644
+--- a/src/instance.c
++++ b/src/instance.c
+@@ -3,47 +3,57 @@
+ 
+ #include <stdlib.h>
+ 
+-static void initialize_state(breeze_instance_t* instance)
++static inline void initialize_node(breeze_instance_t* instance, const breeze_node_t* node)
+ {
+-    const breeze_tree_t* tree = instance->tree;
+-
+-    for (size_t i = 0; i < tree->node_count; ++i) {
+-        const breeze_node_t* node = &tree->nodes[i];
+-        void* state = breeze_instance_state(instance, node->state_offset);
+-
+-        switch (node->type) {
+-            case BREEZE_NODE_ACTION:
+-                *(breeze_action_state_t*)state = (breeze_action_state_t) {
+-                    .active = false,
+-                };
+-                break;
+-
+-            case BREEZE_NODE_SEQUENCE:
+-            case BREEZE_NODE_SELECTOR:
+-                *(breeze_composite_state_t*)state = (breeze_composite_state_t) {
+-                    .running_child = BREEZE_INVALID_NODE_INDEX,
+-                };
+-                break;
+-
+-            case BREEZE_NODE_PARALLEL: {
+-                breeze_parallel_child_state_t* children = state;
+-
+-                for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
+-                    children[j] = BREEZE_PARALLEL_CHILD_PENDING;
+-                }
+-                break;
++    void* state = breeze_instance_state(instance, node->state_offset);
++
++    switch (node->type) {
++        case BREEZE_NODE_ACTION:
++            *(breeze_action_state_t*)state = (breeze_action_state_t) {
++                .active = false,
++            };
++            break;
++
++        case BREEZE_NODE_SEQUENCE:
++        case BREEZE_NODE_SELECTOR:
++            *(breeze_composite_state_t*)state = (breeze_composite_state_t) {
++                .running_child = BREEZE_INVALID_NODE_INDEX,
++            };
++            break;
++
++        case BREEZE_NODE_PARALLEL: {
++            breeze_parallel_child_state_t* children = state;
++
++            for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
++                children[j] = BREEZE_PARALLEL_CHILD_PENDING;
+             }
++            break;
++        }
+ 
+-            case BREEZE_NODE_REPEAT:
+-            case BREEZE_NODE_RETRY:
+-                *(breeze_repetition_state_t*)state = (breeze_repetition_state_t) {0};
+-                break;
++        case BREEZE_NODE_REPEAT:
++        case BREEZE_NODE_RETRY:
++            *(breeze_repetition_state_t*)state = (breeze_repetition_state_t) {0};
++            break;
+ 
+-            case BREEZE_NODE_SUCCEEDER:
+-            case BREEZE_NODE_FAILER:
+-            case BREEZE_NODE_CONDITION:
+-            case BREEZE_NODE_INVERTER:
+-                break;
++        case BREEZE_NODE_SUCCEEDER:
++        case BREEZE_NODE_FAILER:
++        case BREEZE_NODE_CONDITION:
++        case BREEZE_NODE_INVERTER:
++            break;
++    }
++}
++
++static void initialize_state(breeze_instance_t* instance)
++{
++    const breeze_tree_t* tree = instance->tree;
++    if (tree->stateful_nodes) {
++        for (size_t i = 0; i < tree->stateful_node_count; ++i) {
++            initialize_node(instance, &tree->nodes[tree->stateful_nodes[i]]);
++        }
++    } else {
++        /* Empty index or implicit dense index. */
++        for (size_t i = 0; i < tree->stateful_node_count; ++i) {
++            initialize_node(instance, &tree->nodes[i]);
+         }
+     }
+ }
+diff --git a/src/runtime.c b/src/runtime.c
+index cef0f70..5b8ed8c 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -338,51 +338,88 @@ static breeze_error_t tick_node(
+     return BREEZE_ERROR_UNSUPPORTED_NODE;
+ }
+ 
++static inline void abort_node(breeze_instance_t* instance, const breeze_node_t* node)
++{
++    void* state = breeze_instance_state(instance, node->state_offset);
++
++    switch (node->type) {
++        case BREEZE_NODE_ACTION:
++            if (((breeze_action_state_t*)state)->active) {
++                finish_action(instance, node, BREEZE_EXIT_ABORTED);
++            }
++            break;
++
++        case BREEZE_NODE_SEQUENCE:
++        case BREEZE_NODE_SELECTOR:
++            ((breeze_composite_state_t*)state)->running_child =
++                BREEZE_INVALID_NODE_INDEX;
++            break;
++
++        case BREEZE_NODE_PARALLEL: {
++            breeze_parallel_child_state_t* children = state;
++
++            for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
++                children[j] = BREEZE_PARALLEL_CHILD_PENDING;
++            }
++            break;
++        }
++
++        case BREEZE_NODE_REPEAT:
++        case BREEZE_NODE_RETRY:
++            ((breeze_repetition_state_t*)state)->completed = 0;
++            break;
++
++        case BREEZE_NODE_SUCCEEDER:
++        case BREEZE_NODE_FAILER:
++        case BREEZE_NODE_CONDITION:
++        case BREEZE_NODE_INVERTER:
++            break;
++    }
++}
++
++/* First stateful node whose preorder index is at least root. */
++static size_t stateful_lower_bound(const breeze_tree_t* tree, breeze_node_index_t root)
++{
++    size_t first = 0;
++    size_t last = tree->stateful_node_count;
++    while (first < last) {
++        const size_t middle = first + (last - first) / 2;
++        if (tree->stateful_nodes[middle] < root) {
++            first = middle + 1;
++        } else {
++            last = middle;
++        }
++    }
++    return first;
++}
++
+ void breeze_runtime_abort_subtree(
+     breeze_instance_t* instance,
+     breeze_node_index_t root
+ )
+ {
+-    const breeze_node_t* nodes = instance->tree->nodes;
++    const breeze_tree_t* tree = instance->tree;
++    const breeze_node_t* nodes = tree->nodes;
++    if (tree->stateful_node_count == 0) {
++        return;
++    }
+     const breeze_node_index_t end = nodes[root].subtree_end;
+ 
+-    for (breeze_node_index_t i = root; i < end; ++i) {
+-        const breeze_node_t* node = &nodes[i];
+-        void* state = breeze_instance_state(instance, node->state_offset);
+-
+-        switch (node->type) {
+-            case BREEZE_NODE_ACTION:
+-                if (((breeze_action_state_t*)state)->active) {
+-                    finish_action(instance, node, BREEZE_EXIT_ABORTED);
+-                }
+-                break;
+-
+-            case BREEZE_NODE_SEQUENCE:
+-            case BREEZE_NODE_SELECTOR:
+-                ((breeze_composite_state_t*)state)->running_child =
+-                    BREEZE_INVALID_NODE_INDEX;
+-                break;
+-
+-            case BREEZE_NODE_PARALLEL: {
+-                breeze_parallel_child_state_t* children = state;
+-
+-                for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
+-                    children[j] = BREEZE_PARALLEL_CHILD_PENDING;
+-                }
+-                break;
+-            }
+-
+-            case BREEZE_NODE_REPEAT:
+-            case BREEZE_NODE_RETRY:
+-                ((breeze_repetition_state_t*)state)->completed = 0;
+-                break;
++    if (!tree->stateful_nodes) {
++        /* Implicit dense index: preserve contiguous traversal. */
++        for (breeze_node_index_t i = root; i < end; ++i) {
++            abort_node(instance, &nodes[i]);
++        }
++        return;
++    }
+ 
+-            case BREEZE_NODE_SUCCEEDER:
+-            case BREEZE_NODE_FAILER:
+-            case BREEZE_NODE_CONDITION:
+-            case BREEZE_NODE_INVERTER:
+-                break;
++    size_t i = root == 0 ? 0 : stateful_lower_bound(tree, root);
++    for (; i < tree->stateful_node_count; ++i) {
++        const breeze_node_index_t index = tree->stateful_nodes[i];
++        if (index >= end) {
++            break;
+         }
++        abort_node(instance, &nodes[index]);
+     }
+ }
+ 
+diff --git a/src/tree.c b/src/tree.c
+index 10513b4..01a0ce9 100644
+--- a/src/tree.c
++++ b/src/tree.c
+@@ -207,6 +207,7 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
+ {
+     size_t cursor = 0;
+     size_t alignment = 1;
++    size_t stateful_count = 0;
+ 
+     for (size_t i = 0; i < tree->node_count; ++i) {
+         breeze_node_t* node = &tree->nodes[i];
+@@ -279,13 +280,40 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
+             default:
+                 return BREEZE_ERROR_INVALID_ARGUMENT;
+         }
++        if (node->state_offset != BREEZE_INVALID_STATE_OFFSET) {
++            ++stateful_count;
++        }
+     }
+ 
++    tree->stateful_node_count = stateful_count;
+     tree->instance_memory_size = cursor;
+     tree->instance_memory_alignment = alignment;
+     return BREEZE_ERROR_NONE;
+ }
+ 
++/* Build the sparse index only after all state offsets have been assigned. */
++static breeze_error_t build_stateful_index(breeze_tree_t* tree)
++{
++    const size_t count = tree->stateful_node_count;
++    if (count == 0 || count == tree->node_count) {
++        return BREEZE_ERROR_NONE;
++    }
++    if (count > SIZE_MAX / sizeof(*tree->stateful_nodes)) {
++        return BREEZE_ERROR_OVERFLOW;
++    }
++    tree->stateful_nodes = malloc(count * sizeof(*tree->stateful_nodes));
++    if (!tree->stateful_nodes) {
++        return BREEZE_ERROR_OUT_OF_MEMORY;
++    }
++    size_t next = 0;
++    for (size_t i = 0; i < tree->node_count; ++i) {
++        if (tree->nodes[i].state_offset != BREEZE_INVALID_STATE_OFFSET) {
++            tree->stateful_nodes[next++] = (breeze_node_index_t)i;
++        }
++    }
++    return BREEZE_ERROR_NONE;
++}
++
+ breeze_error_t breeze_tree_create(
+     const breeze_node_t* nodes,
+     size_t node_count,
+@@ -318,6 +346,8 @@ breeze_error_t breeze_tree_create(
+     }
+     memcpy(tree->nodes, nodes, nodes_size);
+     tree->node_count = node_count;
++    tree->stateful_nodes = NULL;
++    tree->stateful_node_count = 0;
+ 
+     const breeze_error_t layout_error = calculate_state_layout(tree);
+     if (layout_error != BREEZE_ERROR_NONE) {
+@@ -325,6 +355,12 @@ breeze_error_t breeze_tree_create(
+         return layout_error;
+     }
+ 
++    const breeze_error_t index_error = build_stateful_index(tree);
++    if (index_error != BREEZE_ERROR_NONE) {
++        breeze_tree_destroy(tree);
++        return index_error;
++    }
++
+     *result = tree;
+     return BREEZE_ERROR_NONE;
+ }
+@@ -334,6 +370,7 @@ void breeze_tree_destroy(breeze_tree_t* tree)
+     if (!tree) {
+         return;
+     }
++    free(tree->stateful_nodes);
+     free(tree->nodes);
+     free(tree);
+ }
+diff --git a/src/tree.h b/src/tree.h
+index e2ed2ed..f4615e9 100644
+--- a/src/tree.h
++++ b/src/tree.h
+@@ -68,6 +68,11 @@ struct breeze_tree {
+     size_t node_count;
+     size_t instance_memory_size;
+     size_t instance_memory_alignment;
++
++    /* NULL for wholly stateless or wholly stateful trees. In the latter
++     * case the index is implicit: 0, 1, ..., node_count - 1. */
++    breeze_node_index_t* stateful_nodes;
++    size_t stateful_node_count;
+ };
+ 
+ breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 2398bcf..1b88808 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -31,3 +31,5 @@ breeze_add_test(test_reactive test_reactive.c)
+ breeze_add_test(test_parallel test_parallel.c)
+ 
+ breeze_add_test(test_decorators test_decorators.c)
++
++breeze_add_test(test_stateful_index test_stateful_index.c)
+diff --git a/tests/test_stateful_index.c b/tests/test_stateful_index.c
+new file mode 100644
+index 0000000..b050ec5
+--- /dev/null
++++ b/tests/test_stateful_index.c
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: MIT
++#include "unity.h"
++#include "runtime.h"
++
++static breeze_builder_t* builder;
++static breeze_tree_t* tree;
++static breeze_instance_t* instance;
++static unsigned exits[8];
++static size_t exit_count;
++
++static bool condition(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    return true;
++}
++
++static breeze_status_t running(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    (void)state;
++    return BREEZE_RUNNING;
++}
++
++static void on_exit(void* context, const void* parameters, void* state, breeze_exit_reason_t reason)
++{
++    (void)context;
++    (void)state;
++    TEST_ASSERT_EQUAL_INT(BREEZE_EXIT_ABORTED, reason);
++    TEST_ASSERT_TRUE(exit_count < sizeof(exits) / sizeof(exits[0]));
++    exits[exit_count++] = *(const unsigned*)parameters;
++}
++
++static void add_action(const unsigned* id)
++{
++    const breeze_action_desc_t desc = {
++        .tick = running,
++        .exit = on_exit,
++        .parameters = id,
++    };
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
++}
++
++void setUp(void)
++{
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    tree = NULL;
++    instance = NULL;
++    exit_count = 0;
++}
++
++void tearDown(void)
++{
++    breeze_instance_destroy(instance);
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
++static void build(void)
++{
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    instance = breeze_instance_create(tree, NULL);
++    TEST_ASSERT_NOT_NULL(instance);
++}
++
++static void test_empty_index(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    TEST_ASSERT_NULL(tree->stateful_nodes);
++    TEST_ASSERT_TRUE(tree->stateful_node_count == 0);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_TRUE(exit_count == 0);
++}
++
++static void test_dense_index(void)
++{
++    static const unsigned ids[] = {1, 2};
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    add_action(&ids[0]);
++    add_action(&ids[1]);
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    TEST_ASSERT_NULL(tree->stateful_nodes);
++    TEST_ASSERT_TRUE(tree->stateful_node_count == 3);
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_TRUE(exit_count == 2);
++    TEST_ASSERT_EQUAL_UINT32(1, exits[0]);
++    TEST_ASSERT_EQUAL_UINT32(2, exits[1]);
++}
++
++static void test_sparse_subtree_boundaries(void)
++{
++    static const unsigned ids[] = {1, 2, 3};
++    /* Parallel: action, inverter(action), condition, action, condition.
++     * Stateful indices: 0, 1, 3, 5. */
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    add_action(&ids[0]);
++    TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    add_action(&ids[1]);
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    add_action(&ids[2]);
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    TEST_ASSERT_NOT_NULL(tree->stateful_nodes);
++    TEST_ASSERT_TRUE(tree->stateful_node_count == 4);
++    const breeze_node_index_t expected[] = {0, 1, 3, 5};
++    for (size_t i = 0; i < 4; ++i) {
++        TEST_ASSERT_EQUAL_UINT32(expected[i], tree->stateful_nodes[i]);
++        if (i != 0) {
++            breeze_action_state_t* state = breeze_instance_state(instance, tree->nodes[expected[i]].state_offset);
++            TEST_ASSERT_FALSE(state->active);
++        }
++    }
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    /* Exercise the internal range primitive directly with its busy guard.
++     * The parent Parallel will be reset by the subsequent whole-tree abort. */
++    instance->busy = true;
++    breeze_runtime_abort_subtree(instance, 4); /* Empty range between indexed nodes. */
++    breeze_runtime_abort_subtree(instance, 6); /* Empty range past the final indexed node. */
++    TEST_ASSERT_TRUE(exit_count == 0);
++    breeze_runtime_abort_subtree(instance, 2); /* Stateless root with stateful descendant. */
++    breeze_runtime_abort_subtree(instance, 2);
++    instance->busy = false;
++    TEST_ASSERT_TRUE(exit_count == 1);
++    TEST_ASSERT_EQUAL_UINT32(2, exits[0]);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_TRUE(exit_count == 3);
++    TEST_ASSERT_EQUAL_UINT32(1, exits[1]);
++    TEST_ASSERT_EQUAL_UINT32(3, exits[2]);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_TRUE(exit_count == 6);
++    TEST_ASSERT_EQUAL_UINT32(1, exits[3]);
++    TEST_ASSERT_EQUAL_UINT32(2, exits[4]);
++    TEST_ASSERT_EQUAL_UINT32(3, exits[5]);
++}
++
++static void test_index_ownership(void)
++{
++    static const unsigned id = 1;
++    TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    add_action(&id);
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    breeze_tree_t* second = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(second);
++    TEST_ASSERT_NOT_NULL(second->stateful_nodes);
++    TEST_ASSERT_TRUE(second->stateful_nodes != tree->stateful_nodes);
++    breeze_builder_reset(builder);
++    breeze_tree_destroy(second);
++    TEST_ASSERT_TRUE(tree->stateful_node_count == 1);
++    TEST_ASSERT_EQUAL_UINT32(1, tree->stateful_nodes[0]);
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_empty_index);
++    RUN_TEST(test_dense_index);
++    RUN_TEST(test_sparse_subtree_boundaries);
++    RUN_TEST(test_index_ownership);
++    return UNITY_END();
++}

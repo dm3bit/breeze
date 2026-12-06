@@ -59,12 +59,15 @@ git submodule update --init --recursive
 
 ### Building
 
-```sh
-cmake -S . -B build/release \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DBREEZE_BUILD_TESTS=OFF
+CMake 3.20+ and a C17 compiler are required. From the repository root:
 
-cmake --build build/release --parallel
+```sh
+git submodule update --init --recursive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DBREEZE_BUILD_TESTS=ON -DBREEZE_BUILD_EXAMPLES=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+./build/examples/breeze_guard
 ```
 
 ### Integration
@@ -72,10 +75,15 @@ cmake --build build/release --parallel
 Breeze can be integrated into an existing CMake project:
 
 ```cmake
-add_subdirectory(path/to/breeze)
-
-target_link_libraries(your_target PRIVATE breeze::breeze)
+set(BREEZE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(BREEZE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BREEZE_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+add_subdirectory(external/breeze)
+add_executable(game main.c)
+target_link_libraries(game PRIVATE breeze::breeze)
 ```
+
+Include `<breeze.h>`. See [examples/minimal.c](examples/minimal.c) for a complete three-tick action and [examples/guard.c](examples/guard.c) for a shared-tree simulation.
 
 ### Running Tests
 

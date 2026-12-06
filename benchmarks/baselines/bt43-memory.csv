@@ -1,0 +1,7 @@
+name, mean (ns), stddev (%), confidence (%)
+memory.sequence_8, 104937, 18.938952, 2.262431,
+memory.sequence_64, 784333, 1.983343, 0.449831,
+memory.selector_8, 108754, 21.321398, 2.456272,
+memory.selector_64, 806504, 3.827322, 0.888972,
+memory.resume_after_64, 28990, 6.172423, 0.711077,
+memory.nested_16, 331406, 3.417165, 0.532759,

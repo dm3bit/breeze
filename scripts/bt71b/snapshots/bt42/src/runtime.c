@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+#include "runtime.h"
+
+static void finish_action(
+    breeze_instance_t* instance,
+    const breeze_node_t* node,
+    breeze_exit_reason_t reason
+)
+{
+    breeze_action_state_t* state =
+        breeze_instance_state(instance, node->state_offset);
+    const breeze_action_definition_t* action = &node->data.action;
+
+    state->active = false;
+
+    if (action->desc.exit) {
+        action->desc.exit(
+            instance->context,
+            action->desc.parameters,
+            breeze_instance_state(instance, action->user_state_offset),
+            reason
+        );
+    }
+}
+
+static breeze_error_t tick_action(
+    breeze_instance_t* instance,
+    const breeze_node_t* node,
+    breeze_status_t* status
+)
+{
+    const breeze_action_definition_t* action = &node->data.action;
+    const breeze_action_desc_t* desc = &action->desc;
+    breeze_action_state_t* state =
+        breeze_instance_state(instance, node->state_offset);
+    void* user_state = breeze_instance_state(instance, action->user_state_offset);
+
+    if (!state->active) {
+        state->active = true;
+
+        if (desc->enter) {
+            desc->enter(instance->context, desc->parameters, user_state);
+        }
+    }
+
+    const breeze_status_t result =
+        desc->tick(instance->context, desc->parameters, user_state);
+
+    switch (result) {
+        case BREEZE_SUCCESS:
+            finish_action(instance, node, BREEZE_EXIT_SUCCESS);
+            break;
+
+        case BREEZE_FAILURE:
+            finish_action(instance, node, BREEZE_EXIT_FAILURE);
+            break;
+
+        case BREEZE_RUNNING:
+            break;
+
+        default:
+            return BREEZE_ERROR_INVALID_STATUS;
+    }
+
+    *status = result;
+    return BREEZE_ERROR_NONE;
+}
+
+static breeze_error_t tick_node(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* node = &instance->tree->nodes[index];
+
+    switch (node->type) {
+        case BREEZE_NODE_ACTION:
+            return tick_action(instance, node, status);
+
+        case BREEZE_NODE_CONDITION:
+            *status = node->data.condition.callback(
+                instance->context, node->data.condition.parameters
+            ) ? BREEZE_SUCCESS : BREEZE_FAILURE;
+            return BREEZE_ERROR_NONE;
+
+        case BREEZE_NODE_INVERTER: {
+            breeze_status_t child_status;
+            const breeze_error_t error = tick_node(instance, index + 1u, &child_status);
+
+            if (error != BREEZE_ERROR_NONE) {
+                return error;
+            }
+
+            switch (child_status) {
+                case BREEZE_SUCCESS:
+                    *status = BREEZE_FAILURE;
+                    break;
+                case BREEZE_FAILURE:
+                    *status = BREEZE_SUCCESS;
+                    break;
+                case BREEZE_RUNNING:
+                    *status = BREEZE_RUNNING;
+                    break;
+                default:
+                    return BREEZE_ERROR_INVALID_STATUS;
+            }
+            return BREEZE_ERROR_NONE;
+        }
+
+        case BREEZE_NODE_SEQUENCE:
+        case BREEZE_NODE_SELECTOR:
+        case BREEZE_NODE_PARALLEL:
+            return BREEZE_ERROR_UNSUPPORTED_NODE;
+    }
+
+    return BREEZE_ERROR_UNSUPPORTED_NODE;
+}
+
+void breeze_runtime_abort_subtree(
+    breeze_instance_t* instance,
+    breeze_node_index_t root
+)
+{
+    const breeze_node_t* nodes = instance->tree->nodes;
+    const breeze_node_index_t end = nodes[root].subtree_end;
+
+    for (breeze_node_index_t i = root; i < end; ++i) {
+        const breeze_node_t* node = &nodes[i];
+        void* state = breeze_instance_state(instance, node->state_offset);
+
+        switch (node->type) {
+            case BREEZE_NODE_ACTION:
+                if (((breeze_action_state_t*)state)->active) {
+                    finish_action(instance, node, BREEZE_EXIT_ABORTED);
+                }
+                break;
+
+            case BREEZE_NODE_SEQUENCE:
+            case BREEZE_NODE_SELECTOR:
+                ((breeze_composite_state_t*)state)->running_child =
+                    BREEZE_INVALID_NODE_INDEX;
+                break;
+
+            case BREEZE_NODE_PARALLEL: {
+                breeze_parallel_child_state_t* children = state;
+
+                for (size_t j = 0; j < node->data.parallel.child_count; ++j) {
+                    children[j] = BREEZE_PARALLEL_CHILD_PENDING;
+                }
+                break;
+            }
+
+            case BREEZE_NODE_CONDITION:
+            case BREEZE_NODE_INVERTER:
+                break;
+        }
+    }
+}
+
+breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
+{
+    if (!instance || !status) {
+        return BREEZE_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (instance->busy) {
+        return BREEZE_ERROR_BUSY;
+    }
+
+    instance->busy = true;
+    breeze_status_t result;
+    const breeze_error_t error = tick_node(instance, 0, &result);
+
+    if (error == BREEZE_ERROR_NONE) {
+        *status = result;
+    } else {
+        breeze_runtime_abort_subtree(instance, 0);
+    }
+
+    instance->busy = false;
+    return error;
+}
+
+breeze_error_t breeze_instance_abort(breeze_instance_t* instance)
+{
+    if (!instance) {
+        return BREEZE_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (instance->busy) {
+        return BREEZE_ERROR_BUSY;
+    }
+
+    instance->busy = true;
+    breeze_runtime_abort_subtree(instance, 0);
+    instance->busy = false;
+    return BREEZE_ERROR_NONE;
+}

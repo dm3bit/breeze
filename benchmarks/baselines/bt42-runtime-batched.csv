@@ -1,0 +1,5 @@
+name, mean (ns), stddev (%), confidence (%)
+runtime.condition, 10206, 6.897541, 0.794612,
+runtime.immediate_action, 18626, 8.167210, 0.940881,
+runtime.running_action, 16420, 7.807732, 0.899468,
+runtime.inverter_condition, 18374, 8.512077, 0.980610,

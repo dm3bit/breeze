@@ -1,0 +1,11 @@
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -117,7 +117,7 @@
+     return BREEZE_ERROR_NONE;
+ }
+ 
+-static breeze_error_t tick_reactive_composite(
++static __attribute__((noinline)) breeze_error_t tick_reactive_composite(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t continue_status,

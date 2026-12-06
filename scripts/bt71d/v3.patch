@@ -1,0 +1,142 @@
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -72,7 +72,7 @@
+     breeze_status_t* status
+ );
+ 
+-static breeze_error_t tick_memory_composite(
++static __attribute__((noinline)) breeze_error_t tick_memory_composite(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t continue_status,
+@@ -117,7 +117,7 @@
+     return BREEZE_ERROR_NONE;
+ }
+ 
+-static breeze_error_t tick_reactive_composite(
++static __attribute__((noinline)) breeze_error_t tick_reactive_composite(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t continue_status,
+@@ -160,7 +160,7 @@
+     return BREEZE_ERROR_NONE;
+ }
+ 
+-static breeze_error_t tick_parallel(
++static __attribute__((noinline)) breeze_error_t tick_parallel(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t* status
+@@ -216,7 +216,7 @@
+     return BREEZE_ERROR_NONE;
+ }
+ 
+-static breeze_error_t tick_repetition(
++static __attribute__((noinline)) breeze_error_t tick_repetition(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t* status
+@@ -243,6 +243,55 @@
+         *status = BREEZE_RUNNING;
+     }
+     return BREEZE_ERROR_NONE;
++}
++
++static __attribute__((noinline)) breeze_error_t tick_complex_node(
++    breeze_instance_t* instance,
++    breeze_node_index_t index,
++    breeze_status_t* status
++)
++{
++    const breeze_node_t* node = &instance->tree->nodes[index];
++
++    switch (node->type) {
++        case BREEZE_NODE_SUCCEEDER:
++        case BREEZE_NODE_FAILER: {
++            breeze_status_t result;
++            const breeze_error_t error = tick_node(instance, index + 1u, &result);
++            if (error != BREEZE_ERROR_NONE) {
++                return error;
++            }
++            *status = result == BREEZE_RUNNING ? BREEZE_RUNNING :
++                node->type == BREEZE_NODE_SUCCEEDER ? BREEZE_SUCCESS : BREEZE_FAILURE;
++            return BREEZE_ERROR_NONE;
++        }
++
++        case BREEZE_NODE_REPEAT:
++        case BREEZE_NODE_RETRY:
++            return tick_repetition(instance, index, status);
++
++        case BREEZE_NODE_SEQUENCE:
++        case BREEZE_NODE_SELECTOR:
++            if (node->data.composite.policy == BREEZE_COMPOSITE_REACTIVE) {
++                return tick_reactive_composite(
++                    instance,
++                    index,
++                    node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
++                    status
++                );
++            }
++            return tick_memory_composite(
++                instance,
++                index,
++                node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
++                status
++            );
++
++        case BREEZE_NODE_PARALLEL:
++            return tick_parallel(instance, index, status);
++        default:
++            return BREEZE_ERROR_UNSUPPORTED_NODE;
++    }
+ }
+ 
+ static breeze_error_t tick_node(
+@@ -287,44 +336,9 @@
+             return BREEZE_ERROR_NONE;
+         }
+ 
+-        case BREEZE_NODE_SUCCEEDER:
+-        case BREEZE_NODE_FAILER: {
+-            breeze_status_t result;
+-            const breeze_error_t error = tick_node(instance, index + 1u, &result);
+-            if (error != BREEZE_ERROR_NONE) {
+-                return error;
+-            }
+-            *status = result == BREEZE_RUNNING ? BREEZE_RUNNING :
+-                node->type == BREEZE_NODE_SUCCEEDER ? BREEZE_SUCCESS : BREEZE_FAILURE;
+-            return BREEZE_ERROR_NONE;
+-        }
+-
+-        case BREEZE_NODE_REPEAT:
+-        case BREEZE_NODE_RETRY:
+-            return tick_repetition(instance, index, status);
+-
+-        case BREEZE_NODE_SEQUENCE:
+-        case BREEZE_NODE_SELECTOR:
+-            if (node->data.composite.policy == BREEZE_COMPOSITE_REACTIVE) {
+-                return tick_reactive_composite(
+-                    instance,
+-                    index,
+-                    node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
+-                    status
+-                );
+-            }
+-            return tick_memory_composite(
+-                instance,
+-                index,
+-                node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
+-                status
+-            );
+-
+-        case BREEZE_NODE_PARALLEL:
+-            return tick_parallel(instance, index, status);
+-    }
+-
+-    return BREEZE_ERROR_UNSUPPORTED_NODE;
++        default:
++            return tick_complex_node(instance, index, status);
++    }
+ }
+ 
+ void breeze_runtime_abort_subtree(
