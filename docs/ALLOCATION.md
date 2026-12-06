@@ -221,3 +221,49 @@ portable tracking tests do not depend on linker wrapping.
 
 No production allocation or execution implementation changes are required
 by this increment. Benchmarks and broader platform checks remain deferred.
+
+## Arena and instance pool examples (BT11.5)
+
+Two standalone, application-side examples use only the public allocation APIs.
+They are registered as `example_arena` and `example_instance_pool` in CTest.
+Their checks remain enabled in Release builds.
+
+* `breeze_arena` uses two malloc-backed 64 KiB bump arenas. Each allocation
+  is aligned to `_Alignof(max_align_t)`; resize allocates a new block, copies
+  the preserved bytes and logically releases the old block. Failed resize
+  preserves the original block. Release updates live counts but does not
+  reclaim physical space until reset. Reset is refused while allocations
+  remain live. The example builds a 41-node named subtree with copied
+  parameters, composes it twice into an 83-node persistent definition,
+  destroys the source and builder, poisons and reuses the temporary arena,
+  and successfully inspects and executes the persistent definition. It also
+  exercises capacity failure and failed resize. The live counters are
+  illustrative accounting, not a general-purpose pointer validator.
+* `breeze_instance_pool` uses one contiguous malloc-backed slot buffer and
+  two separately allocated bookkeeping arrays (free-slot stack and live
+  instance pointers). It checks storage-size, alignment and multiplication
+  arithmetic before allocation. Acquire and release use constant-time slot
+  bookkeeping and no additional heap allocation by the pool. The example
+  runs 64 agents for 16 rounds (1,024 ticks and 304 lifetimes), verifies
+  generation-specific state and cancellation before slot reuse, and rejects
+  exhaustion, invalid capacities and duplicate release of a vacant slot.
+  Slots are tied to one immutable tree and must be released outside callbacks.
+  Slot indices are not generation-safe handles: a stale index after reuse
+  can refer to a different live instance. Applications needing that guarantee
+  should add generation-checked handles. The example is single-threaded.
+
+Both examples destroy instances before definitions and destroy allocated
+objects before resetting or freeing their arenas. Neither introduces new
+library APIs or production dependencies. Arena peak/used bytes include
+alignment and abandoned resize blocks; live bytes count requested sizes only.
+The pool backing-size report excludes its two bookkeeping arrays. Neither
+example is a performance benchmark.
+
+Run from a configured build with examples and tests enabled:
+
+```sh
+cmake --build build/debug --parallel
+ctest --test-dir build/debug -R 'example_arena|example_instance_pool' --output-on-failure
+./build/debug/examples/breeze_arena
+./build/debug/examples/breeze_instance_pool
+```
