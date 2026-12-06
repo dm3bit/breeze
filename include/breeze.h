@@ -153,6 +153,12 @@ bool breeze_builder_cooldown_time(
     breeze_clock_fn clock,
     const void* parameters
 );
+/* Append a closed copy of a finalized subtree as one child (or the root).
+ * Borrowed parameters retain their original lifetime requirements.
+ * This increment rejects sources with owned parameters or node metadata.
+ * The source can be destroyed after success. Errors are sticky until reset.
+ * The last appended node for annotation is the copied final preorder node. */
+bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* tree);
 bool breeze_builder_end(breeze_builder_t* builder);
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
 

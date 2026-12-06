@@ -649,6 +649,51 @@ bool breeze_builder_end(breeze_builder_t* builder)
     return true;
 }
 
+/* Replay the validated topology through the normal builder invariants.
+ * Finalization recomputes state offsets and the stateful-node index. */
+static bool append_subtree(
+    breeze_builder_t* builder,
+    const breeze_tree_t* tree,
+    breeze_node_index_t index
+)
+{
+    breeze_node_t node = tree->nodes[index];
+    const breeze_node_index_t end = node.subtree_end;
+    const bool open = end != index + 1u;
+    if (node.type == BREEZE_NODE_ACTION) {
+        node.data.action.user_state_offset = BREEZE_INVALID_STATE_OFFSET;
+    } else if (node.type == BREEZE_NODE_PARALLEL) {
+        node.data.parallel.child_count = 0;
+    }
+    if (!append(builder, node, open)) {
+        return false;
+    }
+    if (open) {
+        for (breeze_node_index_t child = index + 1u; child < end;
+             child = tree->nodes[child].subtree_end) {
+            if (!append_subtree(builder, tree, child)) {
+                return false;
+            }
+        }
+        return breeze_builder_end(builder);
+    }
+    return true;
+}
+
+bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* tree)
+{
+    if (!ready(builder)) {
+        return false;
+    }
+    if (!tree) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    if (tree->owned_parameters || tree->metadata) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_UNSUPPORTED_FEATURE);
+    }
+    return append_subtree(builder, tree, 0);
+}
+
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
 {
     if (!ready(builder)) {

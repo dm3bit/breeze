@@ -56,3 +56,6 @@ breeze_add_test(test_instance_inspect test_instance_inspect.c)
 breeze_add_test(test_trace test_trace.c)
 
 breeze_add_test(test_visualize test_visualize.c)
+
+breeze_add_test(test_trace_order test_trace_order.c)
+breeze_add_test(test_compose test_compose.c)
