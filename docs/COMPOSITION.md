@@ -1,17 +1,25 @@
-# Subtree composition (BT10.1)
+# Subtree composition (BT10.2)
 
 `breeze_builder_append_tree(builder, tree)` appends a finalized definition as
 one complete child of the currently open composite/decorator, or as the root
 of an empty builder. It does not consume the source or open a new frame for
 the caller to close. Ordinary builder rules and sticky errors apply.
 
-This initial increment supports sources with borrowed parameters and no node
-metadata. Sources with owned parameters (including standard helpers using
-copied parameters) or metadata fail with `BREEZE_ERROR_UNSUPPORTED_FEATURE`.
-This explicit restriction avoids dangling pointers and silent metadata loss;
-BT10.2 will extend ownership support. Borrowed callback parameters and clock
-parameters must outlive all uses of the composed definition. Source definitions
+Owned action and condition parameter bytes (including standard helper
+configurations), names and application IDs are independently copied at append.
+Borrowed callback parameters, nested pointers in copied objects and clock
+parameters retain their original lifetime requirements. The copy is shallow,
+not a recursive copy of arbitrary application object graphs. Source definitions
 can be destroyed immediately after a successful append, even before build.
+Names and IDs are preserved exactly, including empty names and duplicate IDs.
+
+Finalized owned parameters now have a sparse sorted index of (node index, byte
+size) records before the max_align_t-aligned payload in the same allocation.
+No pointer-range ownership inference is used. The tree header and node records
+are unchanged in size; borrowed-only trees allocate no ownership block.
+The existing owned_parameters_size accounting includes the index and padding.
+Composition walks ownership and metadata records in preorder using monotonic
+cursors, so traversal is linear in nodes and records, plus bytes copied.
 
 The builder replays preorder topology using normal append/end operations.
 Finalization recalculates state offsets, Parallel child counts and the

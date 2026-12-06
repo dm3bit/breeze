@@ -2,6 +2,8 @@
 #include "unity.h"
 #include "breeze.h"
 #include "breeze_inspect.h"
+#include "breeze_std.h"
+#include "tree.h"
 
 static breeze_builder_t* builder;
 static breeze_tree_t* source;
@@ -152,24 +154,111 @@ static void test_rejections_and_reset(void)
     expect_tick(BREEZE_RUNNING);
 }
 
-static void test_unsupported_ownership(void)
+static breeze_status_t owned_action(void* context, const void* parameters, void* state)
 {
-    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &parameter, sizeof(parameter)));
+    TEST_ASSERT_EQUAL_UINT(0, (uintptr_t)parameters % _Alignof(max_align_t));
+    TEST_ASSERT_EQUAL_INT(7, *(const int*)parameters);
+    return tick(context, parameters, state);
+}
+
+static uint32_t random_zero(void* context, const void* parameters)
+{
+    (void)context;
+    (void)parameters;
+    return 0;
+}
+
+static void test_owned_and_metadata(void)
+{
+    int value = 7;
+    const breeze_action_desc_t desc = {
+        .enter = enter, .tick = owned_action, .parameters = &value,
+        .state_size = sizeof(int), .state_alignment = _Alignof(int),
+    };
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Reusable"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 42));
+    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &value, sizeof(value)));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, ""));
+    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &parameter));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 99));
+    breeze_std_random_chance_t config = {.probability = 1.0, .random = random_zero};
+    TEST_ASSERT_TRUE(breeze_builder_random_chance(builder, &config));
+    TEST_ASSERT_TRUE(breeze_builder_action_copy(builder, &desc, sizeof(value)));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Action"));
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    value = 0;
+    config.probability = 0.0;
     source = breeze_builder_build(builder);
     TEST_ASSERT_NOT_NULL(source);
+    TEST_ASSERT_EQUAL_UINT(3, source->owned_parameters->count);
+    TEST_ASSERT_EQUAL_UINT(1, source->owned_parameters->entries[0].index);
+    TEST_ASSERT_EQUAL_UINT(3, source->owned_parameters->entries[1].index);
+    TEST_ASSERT_EQUAL_UINT(4, source->owned_parameters->entries[2].index);
     breeze_builder_reset(builder);
-    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_FEATURE, breeze_builder_get_error(builder));
+    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "SecondAction"));
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
     breeze_tree_destroy(source);
     source = NULL;
+    build_destination();
+    TEST_ASSERT_EQUAL_UINT(6, destination->owned_parameters->count);
+    TEST_ASSERT_EQUAL_UINT(11, destination->node_count);
+    TEST_ASSERT_EQUAL_PTR(&parameter, destination->nodes[3].data.condition.parameters);
+    TEST_ASSERT_EQUAL_PTR(&parameter, destination->nodes[8].data.condition.parameters);
+    TEST_ASSERT_TRUE(destination->nodes[2].data.condition.parameters !=
+        destination->nodes[7].data.condition.parameters);
+    TEST_ASSERT_TRUE(destination->nodes[5].data.action.desc.parameters !=
+        destination->nodes[10].data.action.desc.parameters);
+    breeze_node_info_t info;
+    for (size_t i = 1; i <= 6; i += 5) {
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i, &info));
+        TEST_ASSERT_EQUAL_STRING("Reusable", info.name);
+        TEST_ASSERT_EQUAL_UINT(42, info.id);
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i + 1, &info));
+        TEST_ASSERT_EQUAL_STRING("", info.name);
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i + 2, &info));
+        TEST_ASSERT_NULL(info.name);
+        TEST_ASSERT_EQUAL_UINT(99, info.id);
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i + 3, &info));
+        TEST_ASSERT_NULL(info.name);
+        TEST_ASSERT_EQUAL_UINT(0, info.id);
+    }
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 5, &info));
+    TEST_ASSERT_EQUAL_STRING("Action", info.name);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 10, &info));
+    TEST_ASSERT_EQUAL_STRING("SecondAction", info.name);
     breeze_builder_reset(builder);
+    expect_tick(BREEZE_RUNNING);
+    expect_tick(BREEZE_SUCCESS);
+    /* Compose an already composed definition and destroy its source. */
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, destination));
+    breeze_instance_destroy(instance);
+    instance = NULL;
+    breeze_tree_destroy(destination);
+    destination = NULL;
+    build_destination();
+    breeze_builder_reset(builder);
+    expect_tick(BREEZE_RUNNING);
+    expect_tick(BREEZE_SUCCESS);
+}
+
+static void test_metadata_only(void)
+{
     TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &parameter));
-    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "named"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Borrowed"));
     source = breeze_builder_build(builder);
     TEST_ASSERT_NOT_NULL(source);
     breeze_builder_reset(builder);
-    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_FEATURE, breeze_builder_get_error(builder));
+    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
+    build_destination();
+    TEST_ASSERT_NULL(destination->owned_parameters);
+    breeze_node_info_t info;
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 0, &info));
+    TEST_ASSERT_EQUAL_STRING("Borrowed", info.name);
+    expect_tick(BREEZE_SUCCESS);
 }
 
 int main(void)
@@ -178,6 +267,7 @@ int main(void)
     RUN_TEST(test_repeated_subtree);
     RUN_TEST(test_root_and_decorator);
     RUN_TEST(test_rejections_and_reset);
-    RUN_TEST(test_unsupported_ownership);
+    RUN_TEST(test_owned_and_metadata);
+    RUN_TEST(test_metadata_only);
     return UNITY_END();
 }

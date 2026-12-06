@@ -97,6 +97,18 @@ typedef struct {
     breeze_node_metadata_t entries[];
 } breeze_tree_metadata_t;
 
+/* Sparse ownership records sorted by preorder index. Payload follows the
+ * records at a max_align_t-aligned offset in the same allocation. */
+typedef struct {
+    size_t index;
+    size_t size;
+} breeze_owned_parameter_info_t;
+
+typedef struct {
+    size_t count;
+    breeze_owned_parameter_info_t entries[];
+} breeze_owned_parameters_t;
+
 struct breeze_tree {
     breeze_node_t* nodes;
     size_t node_count;
@@ -107,7 +119,8 @@ struct breeze_tree {
      * case the index is implicit: 0, 1, ..., node_count - 1. */
     breeze_node_index_t* stateful_nodes;
     size_t stateful_node_count;
-    void* owned_parameters;
+    breeze_owned_parameters_t* owned_parameters;
+    /* Total allocation, including ownership records and alignment padding. */
     size_t owned_parameters_size;
     breeze_tree_metadata_t* metadata;
 };
