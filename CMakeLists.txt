@@ -45,6 +45,7 @@ add_library(breeze STATIC
     src/builder.c
     src/instance.c
     src/runtime.c
+    src/cancel.c
 )
 
 add_library(breeze::breeze ALIAS breeze)
