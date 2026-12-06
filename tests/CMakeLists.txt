@@ -48,3 +48,5 @@ breeze_add_test(test_timeout test_timeout.c)
 breeze_add_test(test_cooldown test_cooldown.c)
 
 breeze_add_test(test_unbounded_repetition test_unbounded_repetition.c)
+
+breeze_add_test(test_inspect test_inspect.c)
