@@ -343,10 +343,93 @@ static void test_default_allocator_failure(void)
     allocator.deallocate(allocator.context, data, 32);
 }
 
+static breeze_status_t allocation_free_action(void* context, const void* parameters, void* state)
+{
+    (void)context;
+    (void)parameters;
+    (void)state;
+    return BREEZE_RUNNING;
+}
+
+/* Interpose the actual C heap entry points, not only custom allocator calls.
+ * No Unity assertions or allocation-performing application callbacks run while armed. */
+static void test_instance_execution_without_allocations(void)
+{
+    breeze_builder_t* builder = breeze_builder_create();
+    TEST_ASSERT_NOT_NULL(builder);
+    const breeze_action_desc_t action = {.tick = allocation_free_action};
+    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
+    TEST_ASSERT_TRUE(breeze_builder_action(builder, &action));
+    TEST_ASSERT_TRUE(breeze_builder_action(builder, &action));
+    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+    breeze_tree_t* tree = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(tree);
+    breeze_builder_destroy(builder);
+    const breeze_allocator_t allocator = breeze_allocator_default();
+    const size_t size = breeze_instance_get_storage_size(tree);
+    remaining = 0;
+    attempts = 0;
+    armed = true;
+    breeze_instance_t* failed = breeze_instance_create(tree, NULL);
+    armed = false;
+    TEST_ASSERT_NULL(failed);
+    TEST_ASSERT_EQUAL_UINT(1, attempts);
+    attempts = 0;
+    armed = true;
+    failed = breeze_instance_create_with_allocator(tree, NULL, &allocator);
+    armed = false;
+    TEST_ASSERT_NULL(failed);
+    TEST_ASSERT_EQUAL_UINT(1, attempts);
+    void* storage = malloc(size);
+    TEST_ASSERT_NOT_NULL(storage);
+    breeze_instance_t* instances[3] = {
+        breeze_instance_create(tree, NULL),
+        breeze_instance_create_with_allocator(tree, NULL, &allocator),
+        NULL,
+    };
+    TEST_ASSERT_NOT_NULL(instances[0]);
+    TEST_ASSERT_NOT_NULL(instances[1]);
+    attempts = 0;
+    remaining = 0;
+    armed = true;
+    instances[2] = breeze_instance_init(tree, NULL, storage, size);
+    armed = false;
+    TEST_ASSERT_NOT_NULL(instances[2]);
+    TEST_ASSERT_EQUAL_UINT(0, attempts);
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < 16; ++j) {
+            breeze_status_t status = BREEZE_FAILURE;
+            attempts = 0;
+            armed = true;
+            const breeze_error_t error = breeze_tick(instances[i], &status);
+            armed = false;
+            TEST_ASSERT_EQUAL_UINT(0, attempts);
+            TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, error);
+            TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
+        }
+        attempts = 0;
+        armed = true;
+        const breeze_error_t error = breeze_instance_abort(instances[i]);
+        armed = false;
+        TEST_ASSERT_EQUAL_UINT(0, attempts);
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, error);
+        breeze_status_t status;
+        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instances[i], &status));
+        attempts = 0;
+        armed = true;
+        breeze_instance_destroy(instances[i]);
+        armed = false;
+        TEST_ASSERT_EQUAL_UINT(0, attempts);
+    }
+    free(storage);
+    breeze_tree_destroy(tree);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_default_allocator_failure);
+    RUN_TEST(test_instance_execution_without_allocations);
     RUN_TEST(test_append_allocation_failures);
     RUN_TEST(test_build_allocation_failures);
     RUN_TEST(test_metadata_allocation_failures);

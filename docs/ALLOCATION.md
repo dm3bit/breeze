@@ -128,7 +128,7 @@ and reset/reuse, but not every possible allocation sequence. No Linux linker
 wrapping is needed for these tests; the earlier default-allocator OOM suite
 is retained. All domains finish with zero live tracked allocations.
 
-## Remaining integration
+## Earlier integration plan (BT11.2)
 
 BT11.3: custom instance allocation. Preserve the existing default 32-byte
 header and requested allocation sizes on the tested x86-64 layout if possible.
@@ -139,7 +139,7 @@ lifecycle callbacks before releasing memory.
 
 BT11.4–6: further cross-domain failure and ownership tests, arena/pool examples,
 performance and layout acceptance. No mutable global allocator. No allocation
-callbacks during ordinary ticking. These are future integration objectives.
+callbacks during ordinary ticking. These were the integration objectives at BT11.2.
 
 ## Instance allocation (BT11.3)
 
@@ -183,3 +183,41 @@ separate fundamentally aligned prefix (32 bytes on this ABI). External and
 ordinary instances have no prefix. No new ownership checks occur in ticking or
 cancellation. Exact layout is ABI-dependent, and custom allocation adds prefix
 storage even if the supplied descriptor is the default adapter.
+
+## Cross-domain ownership verification (BT11.4)
+
+The existing tracking-allocator tests now also fail each observed allocation
+in the second append of a 61-node owned/named source and each allocation in
+finalizing the resulting 123-node definition. The source, destination builder
+and destination definition use independent tracking allocators. Every failure
+is exercised with both immediate destruction and reset/reuse. The tests check
+sticky errors, exact allocation/release sizes, moving resize, source execution
+and unchanged source allocation accounting. On the tested build there are 123
+second-append positions and five finalization positions (256 failure cases
+including both cleanup paths). The earlier root-append and builder-construction
+failure tests remain in place.
+
+A deterministic 24-agent population runs for 12 rounds (288 ticks, 90 instance
+lifetimes including replacements). Default, custom and caller-owned instances
+coexist, with six slots destroyed per nonfinal round and all remaining instances
+released at the end. The source tree and construction builder are destroyed
+before the simulation. Each replacement has a fresh application context state
+and generation marker in its action payload. The custom instance allocator
+fails the next request before each successful custom creation, including when
+other instances are live. The tracker checks that the failed request leaves
+existing allocations intact, that ticking does not change custom allocation
+counts, and that destruction finishes cancellation and, when enabled, reset
+and action-exit trace events before the custom deallocation callback. External
+slot guards are checked after destruction. Every tracking domain ends empty.
+
+The existing Linux non-LTO linker-wrapped test additionally injects failure
+into default and default-adapter custom instance creation. It observes zero
+malloc/realloc calls during external initialization, 16 ticks per ownership
+mode, explicit abort and destruction of a running instance. This is evidence
+for the selected two-action Parallel fixture, not an exhaustive proof of all
+possible callback paths. The wrapper tests use allocation-free application
+callbacks; application allocations are outside the library contract. The
+portable tracking tests do not depend on linker wrapping.
+
+No production allocation or execution implementation changes are required
+by this increment. Benchmarks and broader platform checks remain deferred.
