@@ -18,7 +18,18 @@ typedef enum {
     BREEZE_NODE_SELECTOR,
     BREEZE_NODE_PARALLEL,
     BREEZE_NODE_INVERTER,
+    BREEZE_NODE_SUCCEEDER,
+    BREEZE_NODE_FAILER,
+    BREEZE_NODE_REPEAT,
+    BREEZE_NODE_RETRY,
 } breeze_node_type_t;
+
+static inline bool breeze_node_is_decorator(breeze_node_type_t type)
+{
+    return type == BREEZE_NODE_INVERTER || type == BREEZE_NODE_SUCCEEDER ||
+           type == BREEZE_NODE_FAILER || type == BREEZE_NODE_REPEAT ||
+           type == BREEZE_NODE_RETRY;
+}
 
 typedef struct {
     breeze_action_desc_t desc;
@@ -48,6 +59,7 @@ typedef struct {
         breeze_condition_definition_t condition;
         breeze_composite_definition_t composite;
         breeze_parallel_definition_t parallel;
+        size_t repetition_limit;
     } data;
 } breeze_node_t;
 

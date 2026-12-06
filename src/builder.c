@@ -86,7 +86,7 @@ static bool append(breeze_builder_t* builder, breeze_node_t node, bool open)
     if (builder->depth != 0) {
         const builder_frame_t* parent = &builder->frames[builder->depth - 1u];
 
-        if (builder->nodes[parent->index].type == BREEZE_NODE_INVERTER &&
+        if (breeze_node_is_decorator(builder->nodes[parent->index].type) &&
             parent->child_count != 0) {
             return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
         }
@@ -227,6 +227,38 @@ bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t
 bool breeze_builder_inverter(breeze_builder_t* builder)
 {
     return append(builder, (breeze_node_t) { .type = BREEZE_NODE_INVERTER }, true);
+}
+
+bool breeze_builder_succeeder(breeze_builder_t* builder)
+{
+    return append(builder, (breeze_node_t) { .type = BREEZE_NODE_SUCCEEDER }, true);
+}
+
+bool breeze_builder_failer(breeze_builder_t* builder)
+{
+    return append(builder, (breeze_node_t) { .type = BREEZE_NODE_FAILER }, true);
+}
+
+static bool repetition(breeze_builder_t* builder, breeze_node_type_t type, size_t limit)
+{
+    if (limit == 0) {
+        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+
+    return append(builder, (breeze_node_t) {
+        .type = type,
+        .data.repetition_limit = limit,
+    }, true);
+}
+
+bool breeze_builder_repeat(breeze_builder_t* builder, size_t count)
+{
+    return repetition(builder, BREEZE_NODE_REPEAT, count);
+}
+
+bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts)
+{
+    return repetition(builder, BREEZE_NODE_RETRY, attempts);
 }
 
 bool breeze_builder_end(breeze_builder_t* builder)

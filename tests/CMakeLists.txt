@@ -29,3 +29,5 @@ breeze_add_test(test_memory test_memory.c)
 breeze_add_test(test_reactive test_reactive.c)
 
 breeze_add_test(test_parallel test_parallel.c)
+
+breeze_add_test(test_decorators test_decorators.c)

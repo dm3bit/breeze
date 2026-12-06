@@ -131,6 +131,12 @@ static void test_initial_state(void)
                         ((breeze_parallel_child_state_t*)state)[j]);
                 }
                 break;
+            case BREEZE_NODE_REPEAT:
+            case BREEZE_NODE_RETRY:
+            case BREEZE_NODE_SUCCEEDER:
+            case BREEZE_NODE_FAILER:
+                TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
+                break;
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:
                 TEST_ASSERT_NULL(state);
@@ -172,6 +178,12 @@ static void test_alignment_and_inline_storage(void)
                 break;
             case BREEZE_NODE_PARALLEL:
                 TEST_ASSERT_TRUE((uintptr_t)state % _Alignof(breeze_parallel_child_state_t) == 0);
+                break;
+            case BREEZE_NODE_REPEAT:
+            case BREEZE_NODE_RETRY:
+            case BREEZE_NODE_SUCCEEDER:
+            case BREEZE_NODE_FAILER:
+                TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
                 break;
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:

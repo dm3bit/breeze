@@ -216,6 +216,35 @@ static breeze_error_t tick_parallel(
     return BREEZE_ERROR_NONE;
 }
 
+static breeze_error_t tick_repetition(
+    breeze_instance_t* instance,
+    breeze_node_index_t index,
+    breeze_status_t* status
+)
+{
+    const breeze_node_t* node = &instance->tree->nodes[index];
+    breeze_repetition_state_t* state = breeze_instance_state(instance, node->state_offset);
+    const breeze_status_t counted = node->type == BREEZE_NODE_REPEAT
+        ? BREEZE_SUCCESS : BREEZE_FAILURE;
+    breeze_status_t result;
+    const breeze_error_t error = tick_node(instance, index + 1u, &result);
+
+    if (error != BREEZE_ERROR_NONE) {
+        return error;
+    }
+    if (result == BREEZE_RUNNING) {
+        *status = result;
+        return BREEZE_ERROR_NONE;
+    }
+    if (result != counted || ++state->completed == node->data.repetition_limit) {
+        state->completed = 0;
+        *status = result;
+    } else {
+        *status = BREEZE_RUNNING;
+    }
+    return BREEZE_ERROR_NONE;
+}
+
 static breeze_error_t tick_node(
     breeze_instance_t* instance,
     breeze_node_index_t index,
@@ -257,6 +286,22 @@ static breeze_error_t tick_node(
             }
             return BREEZE_ERROR_NONE;
         }
+
+        case BREEZE_NODE_SUCCEEDER:
+        case BREEZE_NODE_FAILER: {
+            breeze_status_t result;
+            const breeze_error_t error = tick_node(instance, index + 1u, &result);
+            if (error != BREEZE_ERROR_NONE) {
+                return error;
+            }
+            *status = result == BREEZE_RUNNING ? BREEZE_RUNNING :
+                node->type == BREEZE_NODE_SUCCEEDER ? BREEZE_SUCCESS : BREEZE_FAILURE;
+            return BREEZE_ERROR_NONE;
+        }
+
+        case BREEZE_NODE_REPEAT:
+        case BREEZE_NODE_RETRY:
+            return tick_repetition(instance, index, status);
 
         case BREEZE_NODE_SEQUENCE:
         case BREEZE_NODE_SELECTOR:
@@ -316,6 +361,13 @@ void breeze_runtime_abort_subtree(
                 break;
             }
 
+            case BREEZE_NODE_REPEAT:
+            case BREEZE_NODE_RETRY:
+                ((breeze_repetition_state_t*)state)->completed = 0;
+                break;
+
+            case BREEZE_NODE_SUCCEEDER:
+            case BREEZE_NODE_FAILER:
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:
                 break;

@@ -86,6 +86,15 @@ bool breeze_builder_sequence(breeze_builder_t* builder, breeze_composite_policy_
 bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_t policy);
 bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy);
 bool breeze_builder_inverter(breeze_builder_t* builder);
+/* Terminal status overrides; RUNNING is preserved. Each decorator has one child. */
+bool breeze_builder_succeeder(breeze_builder_t* builder);
+bool breeze_builder_failer(breeze_builder_t* builder);
+/* Positive counts only. Repeat requires count successes, fails on first failure.
+ * Retry permits at most attempts total (including the initial attempt), succeeds
+ * on first success. Both tick their child at most once per outer tick and reset
+ * progress on terminal result or abort. */
+bool breeze_builder_repeat(breeze_builder_t* builder, size_t count);
+bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts);
 bool breeze_builder_end(breeze_builder_t* builder);
 breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
 

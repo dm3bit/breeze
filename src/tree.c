@@ -88,6 +88,18 @@ static breeze_error_t validate_node(
             }
             return BREEZE_ERROR_NONE;
 
+        case BREEZE_NODE_REPEAT:
+        case BREEZE_NODE_RETRY:
+            if (node->data.repetition_limit == 0) {
+                return BREEZE_ERROR_INVALID_ARGUMENT;
+            }
+            if (!has_children) {
+                return BREEZE_ERROR_INVALID_STRUCTURE;
+            }
+            return BREEZE_ERROR_NONE;
+
+        case BREEZE_NODE_SUCCEEDER:
+        case BREEZE_NODE_FAILER:
         case BREEZE_NODE_INVERTER:
             if (!has_children) {
                 return BREEZE_ERROR_INVALID_STRUCTURE;
@@ -134,7 +146,7 @@ static breeze_error_t validate_subtree(
         child = nodes[child].subtree_end;
     }
 
-    if (node->type == BREEZE_NODE_INVERTER && child_count != 1) {
+    if (breeze_node_is_decorator(node->type) && child_count != 1) {
         return BREEZE_ERROR_INVALID_STRUCTURE;
     }
     return BREEZE_ERROR_NONE;
@@ -249,6 +261,17 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
                 break;
             }
 
+            case BREEZE_NODE_REPEAT:
+            case BREEZE_NODE_RETRY:
+                if (!reserve_state(&cursor, &alignment,
+                        sizeof(breeze_repetition_state_t),
+                        _Alignof(breeze_repetition_state_t), &node->state_offset)) {
+                    return BREEZE_ERROR_OVERFLOW;
+                }
+                break;
+
+            case BREEZE_NODE_SUCCEEDER:
+            case BREEZE_NODE_FAILER:
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:
                 break;

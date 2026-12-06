@@ -34,6 +34,13 @@ static void initialize_state(breeze_instance_t* instance)
                 break;
             }
 
+            case BREEZE_NODE_REPEAT:
+            case BREEZE_NODE_RETRY:
+                *(breeze_repetition_state_t*)state = (breeze_repetition_state_t) {0};
+                break;
+
+            case BREEZE_NODE_SUCCEEDER:
+            case BREEZE_NODE_FAILER:
             case BREEZE_NODE_CONDITION:
             case BREEZE_NODE_INVERTER:
                 break;

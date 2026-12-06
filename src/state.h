@@ -12,6 +12,10 @@ typedef struct {
     breeze_node_index_t running_child;
 } breeze_composite_state_t;
 
+typedef struct {
+    size_t completed;
+} breeze_repetition_state_t;
+
 /* One entry per direct child, in declaration order. */
 typedef enum {
     BREEZE_PARALLEL_CHILD_PENDING = 0,
