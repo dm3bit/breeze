@@ -3,6 +3,7 @@
 #define BREEZE_INSPECT_H
 
 #include "breeze.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,9 @@ typedef struct {
     /* Exclusive subtree end in preorder; may equal the tree node count. */
     size_t subtree_end;
     bool has_state;
+    /* Optional immutable metadata. Name is borrowed from the tree. */
+    const char* name;
+    uint64_t id; /* Zero means no identifier. */
     union {
         struct {
             size_t state_size;
@@ -45,6 +49,13 @@ typedef struct {
         double duration; /* TimeoutTime, CooldownTime, in seconds. */
     } config;
 } breeze_node_info_t;
+
+/* Annotate the most recently appended node (end() does not change it).
+ * Names are copied immediately; NULL clears the name. Zero clears the ID.
+ * IDs are application-defined labels; uniqueness is not enforced.
+ * Failure is sticky, as with other builder operations. */
+bool breeze_builder_set_node_name(breeze_builder_t* builder, const char* name);
+bool breeze_builder_set_node_id(breeze_builder_t* builder, uint64_t id);
 
 /* Root index is 0. A node has children iff subtree_end > index + 1.
  * Direct children start at index + 1; advance by each child's subtree_end

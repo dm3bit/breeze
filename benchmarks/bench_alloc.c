@@ -158,6 +158,7 @@ int main(int argc, char** argv)
     printf("%s,%s,%zu,%zu,%zu,%zu,%zu,%zu,%zu\n", mode, kind, count, tree->node_count,
         tree->instance_memory_size, sizeof(breeze_instance_t), padding, requested,
         sizeof(*tree) + tree->node_count * sizeof(breeze_node_t) + tree->owned_parameters_size +
+        (tree->metadata ? tree->metadata->size : 0) +
         (tree->stateful_nodes ? tree->stateful_node_count * sizeof(breeze_node_index_t) : 0));
     if (strcmp(mode, "footprint") == 0) {
         const long before = rss_kib();

@@ -85,6 +85,18 @@ typedef struct {
     } data;
 } breeze_node_t;
 
+typedef struct {
+    size_t index;
+    uint64_t id;
+    const char* name;
+} breeze_node_metadata_t;
+
+typedef struct {
+    size_t count;
+    size_t size;
+    breeze_node_metadata_t entries[];
+} breeze_tree_metadata_t;
+
 struct breeze_tree {
     breeze_node_t* nodes;
     size_t node_count;
@@ -97,6 +109,7 @@ struct breeze_tree {
     size_t stateful_node_count;
     void* owned_parameters;
     size_t owned_parameters_size;
+    breeze_tree_metadata_t* metadata;
 };
 
 breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);

@@ -85,6 +85,22 @@ breeze_error_t breeze_tree_inspect_node(
             return BREEZE_ERROR_UNSUPPORTED_NODE;
     }
 
+    if (tree->metadata) {
+        size_t first = 0;
+        size_t end = tree->metadata->count;
+        while (first < end) {
+            const size_t middle = first + (end - first) / 2u;
+            if (tree->metadata->entries[middle].index < index) {
+                first = middle + 1u;
+            } else {
+                end = middle;
+            }
+        }
+        if (first < tree->metadata->count && tree->metadata->entries[first].index == index) {
+            result.name = tree->metadata->entries[first].name;
+            result.id = tree->metadata->entries[first].id;
+        }
+    }
     *info = result;
     return BREEZE_ERROR_NONE;
 }

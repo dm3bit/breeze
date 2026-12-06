@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "tree.h"
 #include "builder.h"
+#include "breeze_inspect.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -21,6 +22,9 @@ typedef struct owned_parameter {
 } owned_parameter_t;
 
 struct breeze_builder {
+    breeze_node_metadata_t* metadata;
+    size_t metadata_count;
+    size_t metadata_capacity;
     owned_parameter_t* owned;
     size_t owned_size;
     breeze_node_t* nodes;
@@ -150,10 +154,164 @@ static void clear_owned(breeze_builder_t* builder)
     builder->owned_size = 0;
 }
 
+static void clear_metadata(breeze_builder_t* builder)
+{
+    for (size_t i = 0; i < builder->metadata_count; ++i) {
+        free((void*)builder->metadata[i].name);
+    }
+    builder->metadata_count = 0;
+}
+
+/* Only the most recently appended node can be annotated. Entries remain
+ * sorted by preorder index, including when names or IDs are replaced. */
+static breeze_node_metadata_t* metadata_entry(breeze_builder_t* builder)
+{
+    if (builder->metadata_count != 0) {
+        breeze_node_metadata_t* last = &builder->metadata[builder->metadata_count - 1u];
+        if (last->index == builder->count - 1u) {
+            return last;
+        }
+    }
+    if (builder->metadata_count == builder->metadata_capacity) {
+        const size_t limit = SIZE_MAX / sizeof(*builder->metadata);
+        size_t capacity = builder->metadata_capacity;
+        if (capacity == limit) {
+            breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+            return NULL;
+        }
+        capacity = capacity == 0 ? (limit < 16u ? limit : 16u) :
+            (capacity > limit / 2u ? limit : capacity * 2u);
+        breeze_node_metadata_t* entries = realloc(builder->metadata, capacity * sizeof(*entries));
+        if (!entries) {
+            breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        builder->metadata = entries;
+        builder->metadata_capacity = capacity;
+    }
+    breeze_node_metadata_t* entry = &builder->metadata[builder->metadata_count++];
+    *entry = (breeze_node_metadata_t){.index = builder->count - 1u};
+    return entry;
+}
+
+static bool metadata_ready(breeze_builder_t* builder)
+{
+    if (!ready(builder)) {
+        return false;
+    }
+    if (builder->count == 0) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+    }
+    return true;
+}
+
+bool breeze_builder_set_node_name(breeze_builder_t* builder, const char* name)
+{
+    if (!metadata_ready(builder)) {
+        return false;
+    }
+    if (!name && (builder->metadata_count == 0 ||
+        builder->metadata[builder->metadata_count - 1u].index != builder->count - 1u)) {
+        return true;
+    }
+    breeze_node_metadata_t* entry = metadata_entry(builder);
+    if (!entry) {
+        return false;
+    }
+    char* copy = NULL;
+    if (name) {
+        const size_t length = strlen(name);
+        if (length == SIZE_MAX) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+        }
+        copy = malloc(length + 1u);
+        if (!copy) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+        }
+        memcpy(copy, name, length + 1u);
+    }
+    free((void*)entry->name);
+    entry->name = copy;
+    return true;
+}
+
+bool breeze_builder_set_node_id(breeze_builder_t* builder, uint64_t id)
+{
+    if (!metadata_ready(builder)) {
+        return false;
+    }
+    if (id == 0 && (builder->metadata_count == 0 ||
+        builder->metadata[builder->metadata_count - 1u].index != builder->count - 1u)) {
+        return true;
+    }
+    breeze_node_metadata_t* entry = metadata_entry(builder);
+    if (!entry) {
+        return false;
+    }
+    entry->id = id;
+    return true;
+}
+
+static breeze_error_t copy_metadata_to_tree(const breeze_builder_t* builder, breeze_tree_t* tree)
+{
+    size_t count = 0;
+    size_t names_size = 0;
+    for (size_t i = 0; i < builder->metadata_count; ++i) {
+        const breeze_node_metadata_t* entry = &builder->metadata[i];
+        if (!entry->name && entry->id == 0) {
+            continue;
+        }
+        ++count;
+        if (entry->name) {
+            const size_t length = strlen(entry->name);
+            if (length >= SIZE_MAX - names_size) {
+                return BREEZE_ERROR_OVERFLOW;
+            }
+            names_size += length + 1u;
+        }
+    }
+    if (count == 0) {
+        return BREEZE_ERROR_NONE;
+    }
+    if (count > (SIZE_MAX - sizeof(breeze_tree_metadata_t)) / sizeof(breeze_node_metadata_t)) {
+        return BREEZE_ERROR_OVERFLOW;
+    }
+    const size_t base = sizeof(breeze_tree_metadata_t) + count * sizeof(breeze_node_metadata_t);
+    if (names_size > SIZE_MAX - base) {
+        return BREEZE_ERROR_OVERFLOW;
+    }
+    breeze_tree_metadata_t* metadata = malloc(base + names_size);
+    if (!metadata) {
+        return BREEZE_ERROR_OUT_OF_MEMORY;
+    }
+    metadata->count = count;
+    metadata->size = base + names_size;
+    char* names = (char*)metadata + base;
+    size_t next = 0;
+    for (size_t i = 0; i < builder->metadata_count; ++i) {
+        const breeze_node_metadata_t* entry = &builder->metadata[i];
+        if (!entry->name && entry->id == 0) {
+            continue;
+        }
+        metadata->entries[next] = *entry;
+        if (entry->name) {
+            const size_t size = strlen(entry->name) + 1u;
+            memcpy(names, entry->name, size);
+            metadata->entries[next].name = names;
+            names += size;
+        }
+        ++next;
+    }
+    tree->metadata = metadata;
+    return BREEZE_ERROR_NONE;
+}
+
 void breeze_builder_destroy(breeze_builder_t* builder)
 {
     if (builder) {
         clear_owned(builder);
+        clear_metadata(builder);
+        free(builder->metadata);
         free(builder->nodes);
         free(builder);
     }
@@ -163,6 +321,7 @@ void breeze_builder_reset(breeze_builder_t* builder)
 {
     if (builder) {
         clear_owned(builder);
+        clear_metadata(builder);
         builder->count = 0;
         builder->depth = 0;
         builder->error = BREEZE_ERROR_NONE;
@@ -512,6 +671,13 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
     if (!copy_owned_to_tree(builder, tree)) {
         breeze_tree_destroy(tree);
         breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    const breeze_error_t metadata_error = copy_metadata_to_tree(builder, tree);
+    if (metadata_error != BREEZE_ERROR_NONE) {
+        breeze_tree_destroy(tree);
+        breeze_builder_fail(builder, metadata_error);
         return NULL;
     }
 

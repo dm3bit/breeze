@@ -2,6 +2,8 @@
 #include "breeze_inspect.h"
 #include "breeze_std.h"
 #include "unity.h"
+#include "tree.h"
+#include <string.h>
 
 static breeze_builder_t* builder;
 static breeze_tree_t* tree;
@@ -182,6 +184,110 @@ static void test_standard_behavior_is_action(void)
     TEST_ASSERT_EQUAL_UINT(0, calls);
 }
 
+static void test_metadata_ownership(void)
+{
+    char name[] = "Guard";
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, name));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, UINT64_MAX));
+    name[0] = 'X';
+    leaf();
+    leaf();
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Old"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "New"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 42));
+    end();
+    /* end() does not change the last appended node. */
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 43));
+    tree = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(tree);
+    breeze_tree_t* second = breeze_builder_build(builder);
+    TEST_ASSERT_NOT_NULL(second);
+    breeze_builder_reset(builder);
+    breeze_node_info_t root = inspect(0, BREEZE_INSPECT_SEQUENCE, 3);
+    TEST_ASSERT_EQUAL_STRING("Guard", root.name);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, root.id);
+    breeze_node_info_t blank = inspect(1, BREEZE_INSPECT_CONDITION, 2);
+    TEST_ASSERT_NULL(blank.name);
+    TEST_ASSERT_EQUAL_UINT64(0, blank.id);
+    breeze_node_info_t last = inspect(2, BREEZE_INSPECT_CONDITION, 3);
+    TEST_ASSERT_EQUAL_STRING("New", last.name);
+    TEST_ASSERT_EQUAL_UINT64(43, last.id);
+    TEST_ASSERT_EQUAL_UINT64(2, tree->metadata->count);
+    breeze_node_info_t other;
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(second, 0, &other));
+    TEST_ASSERT_TRUE(root.name != other.name);
+    breeze_tree_destroy(tree);
+    tree = second;
+    TEST_ASSERT_EQUAL_STRING("Guard", other.name);
+}
+
+static void test_metadata_clear_and_growth(void)
+{
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Remove"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, NULL));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 1));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 0));
+    for (size_t i = 0; i < 40; ++i) {
+        leaf();
+        TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, i + 1));
+        if (i % 2u == 0) {
+            TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, ""));
+        }
+    }
+    end();
+    build();
+    TEST_ASSERT_EQUAL_UINT64(40, tree->metadata->count);
+    TEST_ASSERT_NULL(inspect(0, BREEZE_INSPECT_SEQUENCE, 41).name);
+    for (size_t i = 0; i < 40; ++i) {
+        breeze_node_info_t info = inspect(i + 1, BREEZE_INSPECT_CONDITION, i + 2);
+        TEST_ASSERT_EQUAL_UINT64(i + 1, info.id);
+        if (i % 2u == 0) {
+            TEST_ASSERT_EQUAL_STRING("", info.name);
+        } else {
+            TEST_ASSERT_NULL(info.name);
+        }
+    }
+}
+
+static void test_metadata_optional_and_invalid(void)
+{
+    TEST_ASSERT_FALSE(breeze_builder_set_node_name(NULL, "No"));
+    TEST_ASSERT_FALSE(breeze_builder_set_node_id(builder, 1));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE, breeze_builder_get_error(builder));
+    TEST_ASSERT_FALSE(breeze_builder_set_node_name(builder, "No"));
+    breeze_builder_reset(builder);
+    TEST_ASSERT_TRUE(breeze_builder_wait_until(builder, &(breeze_std_predicate_t){.predicate = condition}));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "WaitUntil"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, NULL));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 0));
+    build();
+    TEST_ASSERT_NULL(tree->metadata);
+    TEST_ASSERT_NULL(inspect(0, BREEZE_INSPECT_ACTION, 1).name);
+    TEST_ASSERT_EQUAL_UINT(0, calls);
+}
+
+static void test_metadata_does_not_change_execution(void)
+{
+    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 7));
+    leaf();
+    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Check"));
+    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 7));
+    end();
+    build();
+    TEST_ASSERT_EQUAL_UINT64(7, inspect(0, BREEZE_INSPECT_SEQUENCE, 2).id);
+    TEST_ASSERT_EQUAL_UINT64(7, inspect(1, BREEZE_INSPECT_CONDITION, 2).id);
+    breeze_instance_t* instance = breeze_instance_create(tree, NULL);
+    TEST_ASSERT_NOT_NULL(instance);
+    breeze_status_t status = BREEZE_FAILURE;
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
+    TEST_ASSERT_EQUAL_INT(BREEZE_SUCCESS, status);
+    TEST_ASSERT_EQUAL_UINT(1, calls);
+    breeze_instance_destroy(instance);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -190,5 +296,9 @@ int main(void)
     RUN_TEST(test_configured_decorators);
     RUN_TEST(test_invalid_arguments);
     RUN_TEST(test_standard_behavior_is_action);
+    RUN_TEST(test_metadata_ownership);
+    RUN_TEST(test_metadata_clear_and_growth);
+    RUN_TEST(test_metadata_optional_and_invalid);
+    RUN_TEST(test_metadata_does_not_change_execution);
     return UNITY_END();
 }
