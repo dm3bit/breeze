@@ -313,7 +313,7 @@ static void test_null_arguments(void)
 static void test_unsupported_composite(void)
 {
     TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
-    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_REACTIVE));
+    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
     append_action();
     TEST_ASSERT_TRUE(breeze_builder_end(builder));
     TEST_ASSERT_TRUE(breeze_builder_end(builder));

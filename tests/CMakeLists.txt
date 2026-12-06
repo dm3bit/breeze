@@ -25,3 +25,5 @@ breeze_add_test(test_runtime test_runtime.c)
 breeze_add_test(test_state_layout test_state_layout.c)
 breeze_add_test(test_tree test_tree.c)
 breeze_add_test(test_memory test_memory.c)
+
+breeze_add_test(test_reactive test_reactive.c)
