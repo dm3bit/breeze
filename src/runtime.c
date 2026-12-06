@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include "runtime.h"
 
+/*
+ * Keeping complex execution paths out of the dispatcher improves GCC
+ * leaf and composite execution (BT7.1b–BT7.1e). Clang retains default
+ * inlining to avoid a measured regression in nested reactive traversal.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#define BREEZE_NOINLINE_COMPLEX __attribute__((noinline))
+#else
+#define BREEZE_NOINLINE_COMPLEX
+#endif
+
 static void finish_action(
     breeze_instance_t* instance,
     const breeze_node_t* node,
@@ -72,7 +83,7 @@ static breeze_error_t tick_node(
     breeze_status_t* status
 );
 
-static breeze_error_t tick_memory_composite(
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_memory_composite(
     breeze_instance_t* instance,
     breeze_node_index_t index,
     breeze_status_t continue_status,
@@ -117,7 +128,7 @@ static breeze_error_t tick_memory_composite(
     return BREEZE_ERROR_NONE;
 }
 
-static breeze_error_t tick_reactive_composite(
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_reactive_composite(
     breeze_instance_t* instance,
     breeze_node_index_t index,
     breeze_status_t continue_status,
@@ -160,7 +171,7 @@ static breeze_error_t tick_reactive_composite(
     return BREEZE_ERROR_NONE;
 }
 
-static breeze_error_t tick_parallel(
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_parallel(
     breeze_instance_t* instance,
     breeze_node_index_t index,
     breeze_status_t* status
@@ -216,7 +227,7 @@ static breeze_error_t tick_parallel(
     return BREEZE_ERROR_NONE;
 }
 
-static breeze_error_t tick_repetition(
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_repetition(
     breeze_instance_t* instance,
     breeze_node_index_t index,
     breeze_status_t* status
