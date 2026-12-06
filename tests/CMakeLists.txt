@@ -33,3 +33,13 @@ breeze_add_test(test_parallel test_parallel.c)
 breeze_add_test(test_decorators test_decorators.c)
 
 breeze_add_test(test_stateful_index test_stateful_index.c)
+
+breeze_add_test(test_std test_std.c)
+
+breeze_add_test(test_owned_parameters test_owned_parameters.c)
+
+# GNU-compatible linker wrapping is used only for Linux allocation-failure tests.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT BREEZE_ENABLE_LTO)
+    breeze_add_test(test_owned_oom test_owned_oom.c)
+    target_link_options(test_owned_oom PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
+endif()

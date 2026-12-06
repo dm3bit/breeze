@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "tree.h"
+#include "builder.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* Open composites occupy a bounded construction stack. */
 typedef struct {
@@ -9,7 +11,17 @@ typedef struct {
     size_t child_count;
 } builder_frame_t;
 
+typedef struct owned_parameter {
+    struct owned_parameter* next;
+    size_t index;
+    size_t offset;
+    size_t size;
+    void* data;
+} owned_parameter_t;
+
 struct breeze_builder {
+    owned_parameter_t* owned;
+    size_t owned_size;
     breeze_node_t* nodes;
     size_t count;
     size_t capacity;
@@ -18,7 +30,7 @@ struct breeze_builder {
     breeze_error_t error;
 };
 
-static bool fail(breeze_builder_t* builder, breeze_error_t error)
+bool breeze_builder_fail(breeze_builder_t* builder, breeze_error_t error)
 {
     if (builder && builder->error == BREEZE_ERROR_NONE) {
         builder->error = error;
@@ -41,7 +53,7 @@ static bool reserve_node(breeze_builder_t* builder)
     }
 
     if (builder->count >= limit) {
-        return fail(builder, BREEZE_ERROR_OVERFLOW);
+        return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
     }
 
     if (builder->count < builder->capacity) {
@@ -61,7 +73,7 @@ static bool reserve_node(breeze_builder_t* builder)
     breeze_node_t* nodes = realloc(builder->nodes, capacity * sizeof(*nodes));
 
     if (!nodes) {
-        return fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+        return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
     }
 
     builder->nodes = nodes;
@@ -76,11 +88,11 @@ static bool append(breeze_builder_t* builder, breeze_node_t node, bool open)
     }
 
     if (builder->depth >= BREEZE_MAX_TREE_DEPTH) {
-        return fail(builder, BREEZE_ERROR_DEPTH_LIMIT);
+        return breeze_builder_fail(builder, BREEZE_ERROR_DEPTH_LIMIT);
     }
 
     if (builder->depth == 0 && builder->count != 0) {
-        return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
     }
 
     if (builder->depth != 0) {
@@ -88,7 +100,7 @@ static bool append(breeze_builder_t* builder, breeze_node_t node, bool open)
 
         if (breeze_node_is_decorator(builder->nodes[parent->index].type) &&
             parent->child_count != 0) {
-            return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+            return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
         }
     }
 
@@ -126,9 +138,21 @@ breeze_builder_t* breeze_builder_create(void)
     return builder;
 }
 
+static void clear_owned(breeze_builder_t* builder)
+{
+    while (builder->owned) {
+        owned_parameter_t* entry = builder->owned;
+        builder->owned = entry->next;
+        free(entry->data);
+        free(entry);
+    }
+    builder->owned_size = 0;
+}
+
 void breeze_builder_destroy(breeze_builder_t* builder)
 {
     if (builder) {
+        clear_owned(builder);
         free(builder->nodes);
         free(builder);
     }
@@ -137,6 +161,7 @@ void breeze_builder_destroy(breeze_builder_t* builder)
 void breeze_builder_reset(breeze_builder_t* builder)
 {
     if (builder) {
+        clear_owned(builder);
         builder->count = 0;
         builder->depth = 0;
         builder->error = BREEZE_ERROR_NONE;
@@ -149,7 +174,7 @@ breeze_error_t breeze_builder_get_error(const breeze_builder_t* builder)
 }
 
 /* Reuse the tree validator for leaf configuration instead of duplicating it. */
-static bool append_leaf(breeze_builder_t* builder, breeze_node_t node)
+static bool validate_leaf(breeze_builder_t* builder, breeze_node_t node)
 {
     if (!ready(builder)) {
         return false;
@@ -159,10 +184,15 @@ static bool append_leaf(breeze_builder_t* builder, breeze_node_t node)
     const breeze_error_t error = breeze_tree_validate(&node, 1);
 
     if (error != BREEZE_ERROR_NONE) {
-        return fail(builder, error);
+        return breeze_builder_fail(builder, error);
     }
 
-    return append(builder, node, false);
+    return true;
+}
+
+static bool append_leaf(breeze_builder_t* builder, breeze_node_t node)
+{
+    return validate_leaf(builder, node) && append(builder, node, false);
 }
 
 bool breeze_builder_action(breeze_builder_t* builder, const breeze_action_desc_t* desc)
@@ -172,7 +202,7 @@ bool breeze_builder_action(breeze_builder_t* builder, const breeze_action_desc_t
     }
 
     if (!desc) {
-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
     }
 
     return append_leaf(builder, (breeze_node_t) {
@@ -190,10 +220,121 @@ bool breeze_builder_condition(breeze_builder_t* builder, breeze_condition_fn cal
     });
 }
 
+/* Parameter copies are construction metadata, never part of hot node records. */
+static bool append_owned(
+    breeze_builder_t* builder,
+    breeze_node_t node,
+    const void* parameters,
+    size_t size
+)
+{
+    if (!ready(builder)) {
+        return false;
+    }
+    if (!parameters || size == 0) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    if (!validate_leaf(builder, node)) {
+        return false;
+    }
+
+    const size_t alignment = _Alignof(max_align_t);
+    const size_t padding = (alignment - builder->owned_size % alignment) % alignment;
+    if (padding > SIZE_MAX - builder->owned_size ||
+        size > SIZE_MAX - builder->owned_size - padding) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+    }
+    const size_t offset = builder->owned_size + padding;
+    owned_parameter_t* entry = malloc(sizeof(*entry));
+    if (!entry) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+    }
+    entry->data = malloc(size);
+    if (!entry->data) {
+        free(entry);
+        return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+    }
+    memcpy(entry->data, parameters, size);
+    if (node.type == BREEZE_NODE_ACTION) {
+        node.data.action.desc.parameters = entry->data;
+    } else {
+        node.data.condition.parameters = entry->data;
+    }
+    const size_t index = builder->count;
+    if (!append(builder, node, false)) {
+        free(entry->data);
+        free(entry);
+        return false;
+    }
+    entry->index = index;
+    entry->offset = offset;
+    entry->size = size;
+    entry->next = builder->owned;
+    builder->owned = entry;
+    builder->owned_size = offset + size;
+    return true;
+}
+
+bool breeze_builder_action_copy(
+    breeze_builder_t* builder,
+    const breeze_action_desc_t* desc,
+    size_t size
+)
+{
+    if (!ready(builder)) {
+        return false;
+    }
+
+    if (!desc) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append_owned(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_ACTION,
+        .data.action.desc = *desc,
+        .data.action.user_state_offset = BREEZE_INVALID_STATE_OFFSET,
+    }, desc->parameters, size);
+}
+
+bool breeze_builder_condition_copy(
+    breeze_builder_t* builder,
+    breeze_condition_fn callback,
+    const void* parameters,
+    size_t size
+)
+{
+    return append_owned(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_CONDITION,
+        .data.condition = { .callback = callback, .parameters = parameters },
+    }, parameters, size);
+}
+
+static bool copy_owned_to_tree(const breeze_builder_t* builder, breeze_tree_t* tree)
+{
+    if (!builder->owned) {
+        return true;
+    }
+    tree->owned_parameters = malloc(builder->owned_size);
+    if (!tree->owned_parameters) {
+        return false;
+    }
+    tree->owned_parameters_size = builder->owned_size;
+    for (const owned_parameter_t* entry = builder->owned; entry; entry = entry->next) {
+        void* data = (unsigned char*)tree->owned_parameters + entry->offset;
+        memcpy(data, entry->data, entry->size);
+        breeze_node_t* node = &tree->nodes[entry->index];
+        if (node->type == BREEZE_NODE_ACTION) {
+            node->data.action.desc.parameters = data;
+        } else {
+            node->data.condition.parameters = data;
+        }
+    }
+    return true;
+}
+
 static bool composite(breeze_builder_t* builder, breeze_node_type_t type, breeze_composite_policy_t policy)
 {
     if (policy != BREEZE_COMPOSITE_REACTIVE && policy != BREEZE_COMPOSITE_MEMORY) {
-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
     }
 
     return append(builder, (breeze_node_t) {
@@ -215,7 +356,7 @@ bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_
 bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy)
 {
     if (policy != BREEZE_PARALLEL_ALL && policy != BREEZE_PARALLEL_ANY) {
-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
     }
 
     return append(builder, (breeze_node_t) {
@@ -242,7 +383,7 @@ bool breeze_builder_failer(breeze_builder_t* builder)
 static bool repetition(breeze_builder_t* builder, breeze_node_type_t type, size_t limit)
 {
     if (limit == 0) {
-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
     }
 
     return append(builder, (breeze_node_t) {
@@ -268,13 +409,13 @@ bool breeze_builder_end(breeze_builder_t* builder)
     }
 
     if (builder->depth == 0) {
-        return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
     }
 
     const builder_frame_t* frame = &builder->frames[builder->depth - 1u];
 
     if (frame->child_count == 0) {
-        return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
     }
 
     builder->nodes[frame->index].subtree_end = (breeze_node_index_t)builder->count;
@@ -289,7 +430,7 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
     }
 
     if (builder->depth != 0 || builder->count == 0) {
-        fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+        breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
         return NULL;
     }
 
@@ -297,7 +438,13 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
     const breeze_error_t error = breeze_tree_create(builder->nodes, builder->count, &tree);
 
     if (error != BREEZE_ERROR_NONE) {
-        fail(builder, error);
+        breeze_builder_fail(builder, error);
+        return NULL;
+    }
+
+    if (!copy_owned_to_tree(builder, tree)) {
+        breeze_tree_destroy(tree);
+        breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
         return NULL;
     }
 

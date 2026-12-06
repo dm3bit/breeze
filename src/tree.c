@@ -348,6 +348,8 @@ breeze_error_t breeze_tree_create(
     tree->node_count = node_count;
     tree->stateful_nodes = NULL;
     tree->stateful_node_count = 0;
+    tree->owned_parameters = NULL;
+    tree->owned_parameters_size = 0;
 
     const breeze_error_t layout_error = calculate_state_layout(tree);
     if (layout_error != BREEZE_ERROR_NONE) {
@@ -370,6 +372,7 @@ void breeze_tree_destroy(breeze_tree_t* tree)
     if (!tree) {
         return;
     }
+    free(tree->owned_parameters);
     free(tree->stateful_nodes);
     free(tree->nodes);
     free(tree);

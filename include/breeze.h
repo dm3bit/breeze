@@ -75,13 +75,30 @@ typedef struct {
 const char* breeze_version(void);
 const char* breeze_error_string(breeze_error_t error);
 /* Builder errors are sticky until reset. Descriptors are copied;
- * parameter objects remain borrowed. Build does not consume the builder. */
+ * parameter objects are borrowed unless a _copy function is used.
+ * Build does not consume the builder. */
 breeze_builder_t* breeze_builder_create(void);
 void breeze_builder_destroy(breeze_builder_t* builder);
 void breeze_builder_reset(breeze_builder_t* builder);
 breeze_error_t breeze_builder_get_error(const breeze_builder_t* builder);
 bool breeze_builder_action(breeze_builder_t* builder, const breeze_action_desc_t* desc);
 bool breeze_builder_condition(breeze_builder_t* builder, breeze_condition_fn callback, const void* parameters);
+/* Copy a nonempty parameter object immediately into builder-owned storage.
+ * Each successful build owns a separate immutable copy. Nested pointers are
+ * not copied; their targets remain borrowed. Supports fundamental alignment
+ * up to _Alignof(max_align_t); size must describe the complete source object.
+ * NULL parameters and zero size are invalid. Reset/destroy frees builder copies. */
+bool breeze_builder_action_copy(
+    breeze_builder_t* builder,
+    const breeze_action_desc_t* desc,
+    size_t size
+);
+bool breeze_builder_condition_copy(
+    breeze_builder_t* builder,
+    breeze_condition_fn callback,
+    const void* parameters,
+    size_t size
+);
 bool breeze_builder_sequence(breeze_builder_t* builder, breeze_composite_policy_t policy);
 bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_t policy);
 bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy);

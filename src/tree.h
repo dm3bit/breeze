@@ -73,6 +73,8 @@ struct breeze_tree {
      * case the index is implicit: 0, 1, ..., node_count - 1. */
     breeze_node_index_t* stateful_nodes;
     size_t stateful_node_count;
+    void* owned_parameters;
+    size_t owned_parameters_size;
 };
 
 breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);
