@@ -38,11 +38,12 @@ typedef struct {
 } breeze_cooldown_time_state_t;
 
 /* One entry per direct child, in declaration order. */
-typedef enum {
+enum {
     BREEZE_PARALLEL_CHILD_PENDING = 0,
     BREEZE_PARALLEL_CHILD_RUNNING,
     BREEZE_PARALLEL_CHILD_SUCCESS,
     BREEZE_PARALLEL_CHILD_FAILURE,
-} breeze_parallel_child_state_t;
+};
+typedef uint8_t breeze_parallel_child_state_t;
 
 #endif /* BREEZE_STATE_H */

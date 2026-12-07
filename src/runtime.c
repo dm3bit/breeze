@@ -42,11 +42,11 @@ static breeze_error_t tick_action(
 
     switch (result) {
         case BREEZE_SUCCESS:
-            finish_action(instance, node, BREEZE_EXIT_SUCCESS);
+            finish_action_prepared(instance, node, state, user_state, BREEZE_EXIT_SUCCESS);
             break;
 
         case BREEZE_FAILURE:
-            finish_action(instance, node, BREEZE_EXIT_FAILURE);
+            finish_action_prepared(instance, node, state, user_state, BREEZE_EXIT_FAILURE);
             break;
 
         case BREEZE_RUNNING:
@@ -60,30 +60,30 @@ static breeze_error_t tick_action(
     return BREEZE_ERROR_NONE;
 }
 
+/* Carry the resolved immutable descriptor through dispatch. Persistent state
+ * and public trace/cancellation identities remain preorder indices. */
 static breeze_error_t tick_node(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 );
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_memory_composite(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t continue_status,
     breeze_status_t* status
 )
 {
     const breeze_node_t* nodes = instance->tree->nodes;
-    const breeze_node_t* node = &nodes[index];
     breeze_composite_state_t* state =
         breeze_instance_state(instance, node->state_offset);
 
-    breeze_node_index_t child = state->running_child;
-    if (child == BREEZE_INVALID_NODE_INDEX) {
-        child = index + 1u;
-    }
+    const breeze_node_t* child = state->running_child == BREEZE_INVALID_NODE_INDEX
+        ? node + 1 : &nodes[state->running_child];
+    const breeze_node_t* end = &nodes[node->subtree_end];
 
-    while (child < node->subtree_end) {
+    while (child < end) {
         breeze_status_t result;
         const breeze_error_t error = tick_node(instance, child, &result);
 
@@ -92,7 +92,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_memory_composite(
         }
 
         if (result == BREEZE_RUNNING) {
-            state->running_child = child;
+            state->running_child = (breeze_node_index_t)(child - nodes);
             *status = result;
             return BREEZE_ERROR_NONE;
         }
@@ -103,7 +103,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_memory_composite(
             return BREEZE_ERROR_NONE;
         }
 
-        child = nodes[child].subtree_end;
+        child = &nodes[child->subtree_end];
     }
 
     state->running_child = BREEZE_INVALID_NODE_INDEX;
@@ -113,19 +113,19 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_memory_composite(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_reactive_composite(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t continue_status,
     breeze_status_t* status
 )
 {
     const breeze_node_t* nodes = instance->tree->nodes;
-    const breeze_node_t* node = &nodes[index];
     breeze_composite_state_t* state =
         breeze_instance_state(instance, node->state_offset);
     const breeze_node_index_t previous = state->running_child;
-    breeze_node_index_t child = index + 1u;
+    const breeze_node_t* child = node + 1;
+    const breeze_node_t* end = &nodes[node->subtree_end];
 
-    while (child < node->subtree_end) {
+    while (child < end) {
         breeze_status_t result;
         const breeze_error_t error = tick_node(instance, child, &result);
 
@@ -136,17 +136,17 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_reactive_composite(
         if (result != continue_status) {
             /* An earlier child displaced the unvisited running subtree.
              * Evaluate the replacement before aborting the old branch. */
-            if (previous != BREEZE_INVALID_NODE_INDEX && child < previous) {
+            if (previous != BREEZE_INVALID_NODE_INDEX && child < &nodes[previous]) {
                 breeze_runtime_abort_subtree(instance, previous);
             }
 
             state->running_child = result == BREEZE_RUNNING
-                ? child : BREEZE_INVALID_NODE_INDEX;
+                ? (breeze_node_index_t)(child - nodes) : BREEZE_INVALID_NODE_INDEX;
             *status = result;
             return BREEZE_ERROR_NONE;
         }
 
-        child = nodes[child].subtree_end;
+        child = &nodes[child->subtree_end];
     }
 
     state->running_child = BREEZE_INVALID_NODE_INDEX;
@@ -156,18 +156,17 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_reactive_composite(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_parallel(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
     const breeze_node_t* nodes = instance->tree->nodes;
-    const breeze_node_t* node = &nodes[index];
     breeze_parallel_child_state_t* children =
         breeze_instance_state(instance, node->state_offset);
     const bool all = node->data.parallel.policy == BREEZE_PARALLEL_ALL;
     const breeze_status_t decisive = all ? BREEZE_FAILURE : BREEZE_SUCCESS;
     bool running = false;
-    breeze_node_index_t child = index + 1u;
+    const breeze_node_t* child = node + 1;
 
     for (size_t i = 0; i < node->data.parallel.child_count; ++i) {
         if (children[i] == BREEZE_PARALLEL_CHILD_PENDING ||
@@ -182,7 +181,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_parallel(
             if (result == decisive) {
                 /* Reset cached results and abort all remaining active descendants
                  * in declaration order, including unvisited running siblings. */
-                breeze_runtime_abort_subtree(instance, index);
+                breeze_runtime_abort_subtree(instance, (breeze_node_index_t)(node - nodes));
                 *status = result;
                 return BREEZE_ERROR_NONE;
             }
@@ -195,7 +194,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_parallel(
         if (children[i] == BREEZE_PARALLEL_CHILD_RUNNING) {
             running = true;
         }
-        child = nodes[child].subtree_end;
+        child = &nodes[child->subtree_end];
     }
 
     if (running) {
@@ -212,16 +211,15 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_parallel(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_repetition(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
     breeze_repetition_state_t* state = breeze_instance_state(instance, node->state_offset);
     const breeze_status_t counted = node->type == BREEZE_NODE_REPEAT
         ? BREEZE_SUCCESS : BREEZE_FAILURE;
     breeze_status_t result;
-    const breeze_error_t error = tick_node(instance, index + 1u, &result);
+    const breeze_error_t error = tick_node(instance, node + 1, &result);
 
     if (error != BREEZE_ERROR_NONE) {
         return error;
@@ -241,14 +239,13 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_repetition(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
     breeze_timeout_state_t* state = breeze_instance_state(instance, node->state_offset);
     breeze_status_t result;
-    const breeze_error_t error = tick_node(instance, index + 1u, &result);
+    const breeze_error_t error = tick_node(instance, node + 1, &result);
     if (error != BREEZE_ERROR_NONE) {
         return error;
     }
@@ -257,7 +254,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout(
         state->evaluated = 0;
     } else if (++state->evaluated == node->data.timeout_ticks) {
         state->evaluated = 0;
-        breeze_runtime_abort_subtree(instance, index + 1u);
+        breeze_runtime_abort_subtree(instance, (breeze_node_index_t)(node - instance->tree->nodes) + 1u);
         result = BREEZE_FAILURE;
     }
     *status = result;
@@ -266,11 +263,10 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
     breeze_timeout_time_state_t* state = breeze_instance_state(instance, node->state_offset);
     const double now = node->data.timeout_time.clock(
         instance->context, node->data.timeout_time.parameters
@@ -279,7 +275,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
         const bool active = state->active;
         *state = (breeze_timeout_time_state_t) {0};
         if (active) {
-            breeze_runtime_abort_subtree(instance, index + 1u);
+            breeze_runtime_abort_subtree(instance, (breeze_node_index_t)(node - instance->tree->nodes) + 1u);
         }
         *status = BREEZE_FAILURE;
         return BREEZE_ERROR_NONE;
@@ -292,14 +288,14 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
         const bool active = state->active;
         *state = (breeze_timeout_time_state_t) {0};
         if (active) {
-            breeze_runtime_abort_subtree(instance, index + 1u);
+            breeze_runtime_abort_subtree(instance, (breeze_node_index_t)(node - instance->tree->nodes) + 1u);
         }
         *status = BREEZE_FAILURE;
         return BREEZE_ERROR_NONE;
     }
     state->active = true;
     state->previous = now;
-    const breeze_error_t error = tick_node(instance, index + 1u, status);
+    const breeze_error_t error = tick_node(instance, node + 1, status);
     if (error == BREEZE_ERROR_NONE && *status != BREEZE_RUNNING) {
         *state = (breeze_timeout_time_state_t) {0};
     }
@@ -308,18 +304,17 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
     breeze_cooldown_state_t* state = breeze_instance_state(instance, node->state_offset);
     if (state->remaining != 0) {
         --state->remaining;
         *status = BREEZE_FAILURE;
         return BREEZE_ERROR_NONE;
     }
-    const breeze_error_t error = tick_node(instance, index + 1u, status);
+    const breeze_error_t error = tick_node(instance, node + 1, status);
     if (error == BREEZE_ERROR_NONE && *status == BREEZE_SUCCESS) {
         state->remaining = node->data.cooldown_ticks;
     }
@@ -328,11 +323,10 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown_time(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
     breeze_cooldown_time_state_t* state = breeze_instance_state(instance, node->state_offset);
     const double now = node->data.cooldown_time.clock(
         instance->context, node->data.cooldown_time.parameters
@@ -342,7 +336,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown_time(
         /* Fail closed: a broken clock cannot bypass a completed cooldown. */
         if (state->running) {
             *state = (breeze_cooldown_time_state_t) {0};
-            breeze_runtime_abort_subtree(instance, index + 1u);
+            breeze_runtime_abort_subtree(instance, (breeze_node_index_t)(node - instance->tree->nodes) + 1u);
         }
         *status = BREEZE_FAILURE;
         return BREEZE_ERROR_NONE;
@@ -355,7 +349,7 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown_time(
         }
         *state = (breeze_cooldown_time_state_t) {0};
     }
-    const breeze_error_t error = tick_node(instance, index + 1u, status);
+    const breeze_error_t error = tick_node(instance, node + 1, status);
     if (error != BREEZE_ERROR_NONE) {
         return error;
     }
@@ -372,17 +366,16 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_cooldown_time(
 
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_extended_decorator(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
     switch (node->type) {
         case BREEZE_NODE_REPEAT_FOREVER:
         case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
         case BREEZE_NODE_RETRY_UNTIL_SUCCESS: {
             breeze_status_t result;
-            const breeze_error_t error = tick_node(instance, index + 1u, &result);
+            const breeze_error_t error = tick_node(instance, node + 1, &result);
             if (error != BREEZE_ERROR_NONE) {
                 return error;
             }
@@ -399,16 +392,16 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_extended_decorator(
         }
 
         case BREEZE_NODE_TIMEOUT:
-            return tick_timeout(instance, index, status);
+            return tick_timeout(instance, node, status);
 
         case BREEZE_NODE_TIMEOUT_TIME:
-            return tick_timeout_time(instance, index, status);
+            return tick_timeout_time(instance, node, status);
 
         case BREEZE_NODE_COOLDOWN:
-            return tick_cooldown(instance, index, status);
+            return tick_cooldown(instance, node, status);
 
         case BREEZE_NODE_COOLDOWN_TIME:
-            return tick_cooldown_time(instance, index, status);
+            return tick_cooldown_time(instance, node, status);
 
         default:
             return BREEZE_ERROR_UNSUPPORTED_NODE;
@@ -421,12 +414,10 @@ static breeze_error_t tick_node_impl(
 static breeze_error_t tick_node(
 #endif
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
-    const breeze_node_t* node = &instance->tree->nodes[index];
-
     switch (node->type) {
         case BREEZE_NODE_ACTION:
             return tick_action(instance, node, status);
@@ -439,7 +430,7 @@ static breeze_error_t tick_node(
 
         case BREEZE_NODE_INVERTER: {
             breeze_status_t child_status;
-            const breeze_error_t error = tick_node(instance, index + 1u, &child_status);
+            const breeze_error_t error = tick_node(instance, node + 1, &child_status);
 
             if (error != BREEZE_ERROR_NONE) {
                 return error;
@@ -464,7 +455,7 @@ static breeze_error_t tick_node(
         case BREEZE_NODE_SUCCEEDER:
         case BREEZE_NODE_FAILER: {
             breeze_status_t result;
-            const breeze_error_t error = tick_node(instance, index + 1u, &result);
+            const breeze_error_t error = tick_node(instance, node + 1, &result);
             if (error != BREEZE_ERROR_NONE) {
                 return error;
             }
@@ -475,42 +466,43 @@ static breeze_error_t tick_node(
 
         case BREEZE_NODE_REPEAT:
         case BREEZE_NODE_RETRY:
-            return tick_repetition(instance, index, status);
+            return tick_repetition(instance, node, status);
 
         case BREEZE_NODE_SEQUENCE:
         case BREEZE_NODE_SELECTOR:
             if (node->data.composite.policy == BREEZE_COMPOSITE_REACTIVE) {
                 return tick_reactive_composite(
                     instance,
-                    index,
-                    node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
+                    node,
+                    node->data.composite.continue_status,
                     status
                 );
             }
             return tick_memory_composite(
                 instance,
-                index,
-                node->type == BREEZE_NODE_SEQUENCE ? BREEZE_SUCCESS : BREEZE_FAILURE,
+                node,
+                node->data.composite.continue_status,
                 status
             );
 
         case BREEZE_NODE_PARALLEL:
-            return tick_parallel(instance, index, status);
+            return tick_parallel(instance, node, status);
 
         default:
-            return tick_extended_decorator(instance, index, status);
+            return tick_extended_decorator(instance, node, status);
     }
 }
 
 #ifdef BREEZE_ENABLE_TRACE
 static breeze_error_t tick_node(
     breeze_instance_t* instance,
-    breeze_node_index_t index,
+    const breeze_node_t* node,
     breeze_status_t* status
 )
 {
+    const size_t index = (size_t)(node - instance->tree->nodes);
     BREEZE_TRACE(instance, .kind = BREEZE_TRACE_NODE_ENTER, .index = index);
-    const breeze_error_t error = tick_node_impl(instance, index, status);
+    const breeze_error_t error = tick_node_impl(instance, node, status);
     BREEZE_TRACE(instance, .kind = BREEZE_TRACE_NODE_RESULT, .index = index,
         .error = error, .status = error == BREEZE_ERROR_NONE ? *status : BREEZE_FAILURE);
     return error;
@@ -530,7 +522,7 @@ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
     instance->busy = true;
     BREEZE_TRACE(instance, .kind = BREEZE_TRACE_TICK_BEGIN, .index = BREEZE_TRACE_NO_NODE);
     breeze_status_t result;
-    const breeze_error_t error = tick_node(instance, 0, &result);
+    const breeze_error_t error = tick_node(instance, instance->tree->nodes, &result);
 
     if (error == BREEZE_ERROR_NONE) {
         *status = result;

@@ -1,0 +1,361 @@
+diff --git a/docs/COMPOSITION.md b/docs/COMPOSITION.md
+index af08bf7..f13128d 100644
+--- a/docs/COMPOSITION.md
++++ b/docs/COMPOSITION.md
+@@ -1,17 +1,25 @@
+-# Subtree composition (BT10.1)
++# Subtree composition (BT10.2)
+ 
+ `breeze_builder_append_tree(builder, tree)` appends a finalized definition as
+ one complete child of the currently open composite/decorator, or as the root
+ of an empty builder. It does not consume the source or open a new frame for
+ the caller to close. Ordinary builder rules and sticky errors apply.
+ 
+-This initial increment supports sources with borrowed parameters and no node
+-metadata. Sources with owned parameters (including standard helpers using
+-copied parameters) or metadata fail with `BREEZE_ERROR_UNSUPPORTED_FEATURE`.
+-This explicit restriction avoids dangling pointers and silent metadata loss;
+-BT10.2 will extend ownership support. Borrowed callback parameters and clock
+-parameters must outlive all uses of the composed definition. Source definitions
++Owned action and condition parameter bytes (including standard helper
++configurations), names and application IDs are independently copied at append.
++Borrowed callback parameters, nested pointers in copied objects and clock
++parameters retain their original lifetime requirements. The copy is shallow,
++not a recursive copy of arbitrary application object graphs. Source definitions
+ can be destroyed immediately after a successful append, even before build.
++Names and IDs are preserved exactly, including empty names and duplicate IDs.
++
++Finalized owned parameters now have a sparse sorted index of (node index, byte
++size) records before the max_align_t-aligned payload in the same allocation.
++No pointer-range ownership inference is used. The tree header and node records
++are unchanged in size; borrowed-only trees allocate no ownership block.
++The existing owned_parameters_size accounting includes the index and padding.
++Composition walks ownership and metadata records in preorder using monotonic
++cursors, so traversal is linear in nodes and records, plus bytes copied.
+ 
+ The builder replays preorder topology using normal append/end operations.
+ Finalization recalculates state offsets, Parallel child counts and the
+diff --git a/include/breeze.h b/include/breeze.h
+index da3e887..7d65b29 100644
+--- a/include/breeze.h
++++ b/include/breeze.h
+@@ -155,7 +155,8 @@ bool breeze_builder_cooldown_time(
+ );
+ /* Append a closed copy of a finalized subtree as one child (or the root).
+  * Borrowed parameters retain their original lifetime requirements.
+- * This increment rejects sources with owned parameters or node metadata.
++ * Owned parameter bytes and node metadata are copied independently.
++ * Nested pointers within copied parameters remain borrowed.
+  * The source can be destroyed after success. Errors are sticky until reset.
+  * The last appended node for annotation is the copied final preorder node. */
+ bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* tree);
+diff --git a/src/builder.c b/src/builder.c
+index 310d935..2e821be 100644
+--- a/src/builder.c
++++ b/src/builder.c
+@@ -468,18 +468,42 @@ bool breeze_builder_condition_copy(
+     }, parameters, size);
+ }
+ 
+-static bool copy_owned_to_tree(const breeze_builder_t* builder, breeze_tree_t* tree)
++static breeze_error_t copy_owned_to_tree(const breeze_builder_t* builder, breeze_tree_t* tree)
+ {
+     if (!builder->owned) {
+-        return true;
++        return BREEZE_ERROR_NONE;
+     }
+-    tree->owned_parameters = malloc(builder->owned_size);
+-    if (!tree->owned_parameters) {
+-        return false;
++    size_t count = 0;
++    for (const owned_parameter_t* entry = builder->owned; entry; entry = entry->next) {
++        ++count;
++    }
++    if (count > (SIZE_MAX - sizeof(breeze_owned_parameters_t)) /
++        sizeof(breeze_owned_parameter_info_t)) {
++        return BREEZE_ERROR_OVERFLOW;
+     }
+-    tree->owned_parameters_size = builder->owned_size;
++    const size_t base = sizeof(breeze_owned_parameters_t) +
++        count * sizeof(breeze_owned_parameter_info_t);
++    const size_t alignment = _Alignof(max_align_t);
++    const size_t padding = (alignment - base % alignment) % alignment;
++    if (padding > SIZE_MAX - base || builder->owned_size > SIZE_MAX - base - padding) {
++        return BREEZE_ERROR_OVERFLOW;
++    }
++    const size_t payload_offset = base + padding;
++    const size_t size = payload_offset + builder->owned_size;
++    breeze_owned_parameters_t* owned = malloc(size);
++    if (!owned) {
++        return BREEZE_ERROR_OUT_OF_MEMORY;
++    }
++    owned->count = count;
++    tree->owned_parameters = owned;
++    tree->owned_parameters_size = size;
++    unsigned char* payload = (unsigned char*)owned + payload_offset;
++    /* Builder records are in reverse append order. Fill backwards to
++     * obtain a sorted sparse index without sorting or another allocation. */
++    size_t next = count;
+     for (const owned_parameter_t* entry = builder->owned; entry; entry = entry->next) {
+-        void* data = (unsigned char*)tree->owned_parameters + entry->offset;
++        owned->entries[--next] = (breeze_owned_parameter_info_t){entry->index, entry->size};
++        void* data = payload + entry->offset;
+         memcpy(data, entry->data, entry->size);
+         breeze_node_t* node = &tree->nodes[entry->index];
+         if (node->type == BREEZE_NODE_ACTION) {
+@@ -488,7 +512,7 @@ static bool copy_owned_to_tree(const breeze_builder_t* builder, breeze_tree_t* t
+             node->data.condition.parameters = data;
+         }
+     }
+-    return true;
++    return BREEZE_ERROR_NONE;
+ }
+ 
+ static bool composite(breeze_builder_t* builder, breeze_node_type_t type, breeze_composite_policy_t policy)
+@@ -654,7 +678,9 @@ bool breeze_builder_end(breeze_builder_t* builder)
+ static bool append_subtree(
+     breeze_builder_t* builder,
+     const breeze_tree_t* tree,
+-    breeze_node_index_t index
++    breeze_node_index_t index,
++    size_t* owned_cursor,
++    size_t* metadata_cursor
+ )
+ {
+     breeze_node_t node = tree->nodes[index];
+@@ -665,13 +691,32 @@ static bool append_subtree(
+     } else if (node.type == BREEZE_NODE_PARALLEL) {
+         node.data.parallel.child_count = 0;
+     }
+-    if (!append(builder, node, open)) {
++    const breeze_owned_parameters_t* owned = tree->owned_parameters;
++    if (owned && *owned_cursor < owned->count &&
++        owned->entries[*owned_cursor].index == index) {
++        const void* parameters = node.type == BREEZE_NODE_ACTION ?
++            node.data.action.desc.parameters : node.data.condition.parameters;
++        if (!append_owned(builder, node, parameters, owned->entries[*owned_cursor].size)) {
++            return false;
++        }
++        ++*owned_cursor;
++    } else if (!append(builder, node, open)) {
+         return false;
+     }
++    const breeze_tree_metadata_t* metadata = tree->metadata;
++    if (metadata && *metadata_cursor < metadata->count &&
++        metadata->entries[*metadata_cursor].index == index) {
++        const breeze_node_metadata_t* entry = &metadata->entries[*metadata_cursor];
++        if (!breeze_builder_set_node_name(builder, entry->name) ||
++            !breeze_builder_set_node_id(builder, entry->id)) {
++            return false;
++        }
++        ++*metadata_cursor;
++    }
+     if (open) {
+         for (breeze_node_index_t child = index + 1u; child < end;
+              child = tree->nodes[child].subtree_end) {
+-            if (!append_subtree(builder, tree, child)) {
++            if (!append_subtree(builder, tree, child, owned_cursor, metadata_cursor)) {
+                 return false;
+             }
+         }
+@@ -688,10 +733,9 @@ bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t*
+     if (!tree) {
+         return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+     }
+-    if (tree->owned_parameters || tree->metadata) {
+-        return breeze_builder_fail(builder, BREEZE_ERROR_UNSUPPORTED_FEATURE);
+-    }
+-    return append_subtree(builder, tree, 0);
++    size_t owned_cursor = 0;
++    size_t metadata_cursor = 0;
++    return append_subtree(builder, tree, 0, &owned_cursor, &metadata_cursor);
+ }
+ 
+ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
+@@ -713,9 +757,10 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
+         return NULL;
+     }
+ 
+-    if (!copy_owned_to_tree(builder, tree)) {
++    const breeze_error_t owned_error = copy_owned_to_tree(builder, tree);
++    if (owned_error != BREEZE_ERROR_NONE) {
+         breeze_tree_destroy(tree);
+-        breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
++        breeze_builder_fail(builder, owned_error);
+         return NULL;
+     }
+ 
+diff --git a/src/tree.h b/src/tree.h
+index f613505..4ade7d9 100644
+--- a/src/tree.h
++++ b/src/tree.h
+@@ -97,6 +97,18 @@ typedef struct {
+     breeze_node_metadata_t entries[];
+ } breeze_tree_metadata_t;
+ 
++/* Sparse ownership records sorted by preorder index. Payload follows the
++ * records at a max_align_t-aligned offset in the same allocation. */
++typedef struct {
++    size_t index;
++    size_t size;
++} breeze_owned_parameter_info_t;
++
++typedef struct {
++    size_t count;
++    breeze_owned_parameter_info_t entries[];
++} breeze_owned_parameters_t;
++
+ struct breeze_tree {
+     breeze_node_t* nodes;
+     size_t node_count;
+@@ -107,7 +119,8 @@ struct breeze_tree {
+      * case the index is implicit: 0, 1, ..., node_count - 1. */
+     breeze_node_index_t* stateful_nodes;
+     size_t stateful_node_count;
+-    void* owned_parameters;
++    breeze_owned_parameters_t* owned_parameters;
++    /* Total allocation, including ownership records and alignment padding. */
+     size_t owned_parameters_size;
+     breeze_tree_metadata_t* metadata;
+ };
+diff --git a/tests/test_compose.c b/tests/test_compose.c
+index 11668d9..bdd5419 100644
+--- a/tests/test_compose.c
++++ b/tests/test_compose.c
+@@ -2,6 +2,8 @@
+ #include "unity.h"
+ #include "breeze.h"
+ #include "breeze_inspect.h"
++#include "breeze_std.h"
++#include "tree.h"
+ 
+ static breeze_builder_t* builder;
+ static breeze_tree_t* source;
+@@ -152,24 +154,111 @@ static void test_rejections_and_reset(void)
+     expect_tick(BREEZE_RUNNING);
+ }
+ 
+-static void test_unsupported_ownership(void)
++static breeze_status_t owned_action(void* context, const void* parameters, void* state)
+ {
+-    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &parameter, sizeof(parameter)));
++    TEST_ASSERT_EQUAL_UINT(0, (uintptr_t)parameters % _Alignof(max_align_t));
++    TEST_ASSERT_EQUAL_INT(7, *(const int*)parameters);
++    return tick(context, parameters, state);
++}
++
++static uint32_t random_zero(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    return 0;
++}
++
++static void test_owned_and_metadata(void)
++{
++    int value = 7;
++    const breeze_action_desc_t desc = {
++        .enter = enter, .tick = owned_action, .parameters = &value,
++        .state_size = sizeof(int), .state_alignment = _Alignof(int),
++    };
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Reusable"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 42));
++    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &value, sizeof(value)));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, ""));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &parameter));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 99));
++    breeze_std_random_chance_t config = {.probability = 1.0, .random = random_zero};
++    TEST_ASSERT_TRUE(breeze_builder_random_chance(builder, &config));
++    TEST_ASSERT_TRUE(breeze_builder_action_copy(builder, &desc, sizeof(value)));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Action"));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    value = 0;
++    config.probability = 0.0;
+     source = breeze_builder_build(builder);
+     TEST_ASSERT_NOT_NULL(source);
++    TEST_ASSERT_EQUAL_UINT(3, source->owned_parameters->count);
++    TEST_ASSERT_EQUAL_UINT(1, source->owned_parameters->entries[0].index);
++    TEST_ASSERT_EQUAL_UINT(3, source->owned_parameters->entries[1].index);
++    TEST_ASSERT_EQUAL_UINT(4, source->owned_parameters->entries[2].index);
+     breeze_builder_reset(builder);
+-    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
+-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_FEATURE, breeze_builder_get_error(builder));
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "SecondAction"));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
+     breeze_tree_destroy(source);
+     source = NULL;
++    build_destination();
++    TEST_ASSERT_EQUAL_UINT(6, destination->owned_parameters->count);
++    TEST_ASSERT_EQUAL_UINT(11, destination->node_count);
++    TEST_ASSERT_EQUAL_PTR(&parameter, destination->nodes[3].data.condition.parameters);
++    TEST_ASSERT_EQUAL_PTR(&parameter, destination->nodes[8].data.condition.parameters);
++    TEST_ASSERT_TRUE(destination->nodes[2].data.condition.parameters !=
++        destination->nodes[7].data.condition.parameters);
++    TEST_ASSERT_TRUE(destination->nodes[5].data.action.desc.parameters !=
++        destination->nodes[10].data.action.desc.parameters);
++    breeze_node_info_t info;
++    for (size_t i = 1; i <= 6; i += 5) {
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i, &info));
++        TEST_ASSERT_EQUAL_STRING("Reusable", info.name);
++        TEST_ASSERT_EQUAL_UINT(42, info.id);
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i + 1, &info));
++        TEST_ASSERT_EQUAL_STRING("", info.name);
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i + 2, &info));
++        TEST_ASSERT_NULL(info.name);
++        TEST_ASSERT_EQUAL_UINT(99, info.id);
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, i + 3, &info));
++        TEST_ASSERT_NULL(info.name);
++        TEST_ASSERT_EQUAL_UINT(0, info.id);
++    }
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 5, &info));
++    TEST_ASSERT_EQUAL_STRING("Action", info.name);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 10, &info));
++    TEST_ASSERT_EQUAL_STRING("SecondAction", info.name);
++    breeze_builder_reset(builder);
++    expect_tick(BREEZE_RUNNING);
++    expect_tick(BREEZE_SUCCESS);
++    /* Compose an already composed definition and destroy its source. */
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, destination));
++    breeze_instance_destroy(instance);
++    instance = NULL;
++    breeze_tree_destroy(destination);
++    destination = NULL;
++    build_destination();
+     breeze_builder_reset(builder);
++    expect_tick(BREEZE_RUNNING);
++    expect_tick(BREEZE_SUCCESS);
++}
++
++static void test_metadata_only(void)
++{
+     TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &parameter));
+-    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "named"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Borrowed"));
+     source = breeze_builder_build(builder);
+     TEST_ASSERT_NOT_NULL(source);
+     breeze_builder_reset(builder);
+-    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
+-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_FEATURE, breeze_builder_get_error(builder));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    build_destination();
++    TEST_ASSERT_NULL(destination->owned_parameters);
++    breeze_node_info_t info;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 0, &info));
++    TEST_ASSERT_EQUAL_STRING("Borrowed", info.name);
++    expect_tick(BREEZE_SUCCESS);
+ }
+ 
+ int main(void)
+@@ -178,6 +267,7 @@ int main(void)
+     RUN_TEST(test_repeated_subtree);
+     RUN_TEST(test_root_and_decorator);
+     RUN_TEST(test_rejections_and_reset);
+-    RUN_TEST(test_unsupported_ownership);
++    RUN_TEST(test_owned_and_metadata);
++    RUN_TEST(test_metadata_only);
+     return UNITY_END();
+ }

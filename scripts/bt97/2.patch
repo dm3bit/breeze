@@ -1,0 +1,600 @@
+diff --git a/benchmarks/bench_alloc.c b/benchmarks/bench_alloc.c
+index 75e0aa0..5c94979 100644
+--- a/benchmarks/bench_alloc.c
++++ b/benchmarks/bench_alloc.c
+@@ -158,6 +158,7 @@ int main(int argc, char** argv)
+     printf("%s,%s,%zu,%zu,%zu,%zu,%zu,%zu,%zu\n", mode, kind, count, tree->node_count,
+         tree->instance_memory_size, sizeof(breeze_instance_t), padding, requested,
+         sizeof(*tree) + tree->node_count * sizeof(breeze_node_t) + tree->owned_parameters_size +
++        (tree->metadata ? tree->metadata->size : 0) +
+         (tree->stateful_nodes ? tree->stateful_node_count * sizeof(breeze_node_index_t) : 0));
+     if (strcmp(mode, "footprint") == 0) {
+         const long before = rss_kib();
+diff --git a/docs/INSPECTION.md b/docs/INSPECTION.md
+index be8906e..5f73aef 100644
+--- a/docs/INSPECTION.md
++++ b/docs/INSPECTION.md
+@@ -1,12 +1,13 @@
+-# Tree inspection (BT9.1)
++# Tree inspection (BT9.1–BT9.2)
+ 
+ Include `breeze_inspect.h` and link the ordinary `breeze::breeze` target.
+ Inspection is a read-only operation on a live finalized tree. Node indices are
+ zero-based preorder positions, stable for that tree's lifetime, not persistent
+ IDs across rebuilt definitions. The root is index zero.
+ 
+-`breeze_tree_inspect_node(tree, index, &info)` returns an independent value
+-snapshot in O(1) time, with no allocations, callbacks or instance access.
++`breeze_tree_inspect_node(tree, index, &info)` returns a value snapshot (with an optional borrowed name), with no allocations,
++callbacks or instance access. Lookup is O(1) without metadata and O(log M)
++with M annotated nodes.
+ Invalid arguments return `BREEZE_ERROR_INVALID_ARGUMENT`; the output is
+ unchanged on errors. The public inspection enum is mapped explicitly from
+ private node types. Only read the configuration union member corresponding to
+@@ -46,7 +47,8 @@ static breeze_error_t print_tree(const breeze_tree_t* tree, size_t index, unsign
+ }
+ ```
+ 
+-Include `<stdio.h>` for this example. The traversal is O(N), with stack depth
++Include `<stdio.h>` for this example. The traversal is O(N) without metadata and O(N log(M+1)) for M >= 1
++annotated nodes, with stack depth
+ bounded by the tree depth limit. No parent table or extra node metadata is
+ needed. Independent readers may inspect the immutable tree concurrently while
+ its lifetime is externally protected. No synchronization is provided for
+@@ -54,6 +56,34 @@ concurrent destruction.
+ 
+ Standard behaviors are ordinary actions or conditions; their semantic names
+ are not inferred from callback addresses or parameter pointers. User metadata
+-will be handled separately. This API exposes neither callbacks nor parameter
++is described below. This API exposes neither callbacks nor parameter
+ objects, mutable state pointers, current action activation, last statuses or
+ historical execution information. These are separate observability concerns.
++
++## Optional node metadata (BT9.2)
++
++Call `breeze_builder_set_node_name(builder, "Patrol")` and/or
++`breeze_builder_set_node_id(builder, 42)` immediately after appending a node.
++Both target the most recently appended node, even after `breeze_builder_end()`;
++annotate a composite before adding its children. Calling before appending any
++node is a sticky invalid-structure error. Repeated calls replace the previous
++value. NULL clears the name; an empty string is a valid name. Zero clears the
++ID; all other uint64_t values are application-defined labels. IDs and names
++need not be unique; applications that require stable unique IDs must assign
++and validate them themselves. No ID lookup is provided in this increment.
++
++Names are copied on assignment. Each successful build owns an independent
++snapshot, valid until tree destruction, regardless of builder reset or reuse.
++`breeze_tree_inspect_node` returns the name (a borrowed immutable string) and
++ID, or NULL/zero for absent metadata. Do not free the returned string. An
++inspection result containing a name must not outlive its tree if that name
++will be accessed. Metadata is independent of callback parameters and does
++not invoke callbacks. Standard behaviors can be named explicitly in the same
++way as any other node; no automatic names are assigned.
++
++The finalized tree stores a single optional sparse block of sorted entries
++and copied strings. Unannotated trees allocate no block. Inspection is O(1)
++without metadata, O(log M) with M annotated nodes. The tree header contains
++one extra pointer; node and instance layouts are unchanged. There are no
++metadata reads during tick or cancellation. Builder reset releases copied
++names and retains vector capacity for reuse; destruction releases everything.
+diff --git a/include/breeze_inspect.h b/include/breeze_inspect.h
+index 0946071..0588195 100644
+--- a/include/breeze_inspect.h
++++ b/include/breeze_inspect.h
+@@ -3,6 +3,7 @@
+ #define BREEZE_INSPECT_H
+ 
+ #include "breeze.h"
++#include <stdint.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -34,6 +35,9 @@ typedef struct {
+     /* Exclusive subtree end in preorder; may equal the tree node count. */
+     size_t subtree_end;
+     bool has_state;
++    /* Optional immutable metadata. Name is borrowed from the tree. */
++    const char* name;
++    uint64_t id; /* Zero means no identifier. */
+     union {
+         struct {
+             size_t state_size;
+@@ -46,6 +50,13 @@ typedef struct {
+     } config;
+ } breeze_node_info_t;
+ 
++/* Annotate the most recently appended node (end() does not change it).
++ * Names are copied immediately; NULL clears the name. Zero clears the ID.
++ * IDs are application-defined labels; uniqueness is not enforced.
++ * Failure is sticky, as with other builder operations. */
++bool breeze_builder_set_node_name(breeze_builder_t* builder, const char* name);
++bool breeze_builder_set_node_id(breeze_builder_t* builder, uint64_t id);
++
+ /* Root index is 0. A node has children iff subtree_end > index + 1.
+  * Direct children start at index + 1; advance by each child's subtree_end
+  * until reaching the parent's subtree_end. No allocations or callbacks.
+diff --git a/src/builder.c b/src/builder.c
+index 19fd122..23ba9fb 100644
+--- a/src/builder.c
++++ b/src/builder.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "tree.h"
+ #include "builder.h"
++#include "breeze_inspect.h"
+ 
+ #include <math.h>
+ #include <stdlib.h>
+@@ -21,6 +22,9 @@ typedef struct owned_parameter {
+ } owned_parameter_t;
+ 
+ struct breeze_builder {
++    breeze_node_metadata_t* metadata;
++    size_t metadata_count;
++    size_t metadata_capacity;
+     owned_parameter_t* owned;
+     size_t owned_size;
+     breeze_node_t* nodes;
+@@ -150,10 +154,164 @@ static void clear_owned(breeze_builder_t* builder)
+     builder->owned_size = 0;
+ }
+ 
++static void clear_metadata(breeze_builder_t* builder)
++{
++    for (size_t i = 0; i < builder->metadata_count; ++i) {
++        free((void*)builder->metadata[i].name);
++    }
++    builder->metadata_count = 0;
++}
++
++/* Only the most recently appended node can be annotated. Entries remain
++ * sorted by preorder index, including when names or IDs are replaced. */
++static breeze_node_metadata_t* metadata_entry(breeze_builder_t* builder)
++{
++    if (builder->metadata_count != 0) {
++        breeze_node_metadata_t* last = &builder->metadata[builder->metadata_count - 1u];
++        if (last->index == builder->count - 1u) {
++            return last;
++        }
++    }
++    if (builder->metadata_count == builder->metadata_capacity) {
++        const size_t limit = SIZE_MAX / sizeof(*builder->metadata);
++        size_t capacity = builder->metadata_capacity;
++        if (capacity == limit) {
++            breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
++            return NULL;
++        }
++        capacity = capacity == 0 ? (limit < 16u ? limit : 16u) :
++            (capacity > limit / 2u ? limit : capacity * 2u);
++        breeze_node_metadata_t* entries = realloc(builder->metadata, capacity * sizeof(*entries));
++        if (!entries) {
++            breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
++            return NULL;
++        }
++        builder->metadata = entries;
++        builder->metadata_capacity = capacity;
++    }
++    breeze_node_metadata_t* entry = &builder->metadata[builder->metadata_count++];
++    *entry = (breeze_node_metadata_t){.index = builder->count - 1u};
++    return entry;
++}
++
++static bool metadata_ready(breeze_builder_t* builder)
++{
++    if (!ready(builder)) {
++        return false;
++    }
++    if (builder->count == 0) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
++    }
++    return true;
++}
++
++bool breeze_builder_set_node_name(breeze_builder_t* builder, const char* name)
++{
++    if (!metadata_ready(builder)) {
++        return false;
++    }
++    if (!name && (builder->metadata_count == 0 ||
++        builder->metadata[builder->metadata_count - 1u].index != builder->count - 1u)) {
++        return true;
++    }
++    breeze_node_metadata_t* entry = metadata_entry(builder);
++    if (!entry) {
++        return false;
++    }
++    char* copy = NULL;
++    if (name) {
++        const size_t length = strlen(name);
++        if (length == SIZE_MAX) {
++            return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
++        }
++        copy = malloc(length + 1u);
++        if (!copy) {
++            return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
++        }
++        memcpy(copy, name, length + 1u);
++    }
++    free((void*)entry->name);
++    entry->name = copy;
++    return true;
++}
++
++bool breeze_builder_set_node_id(breeze_builder_t* builder, uint64_t id)
++{
++    if (!metadata_ready(builder)) {
++        return false;
++    }
++    if (id == 0 && (builder->metadata_count == 0 ||
++        builder->metadata[builder->metadata_count - 1u].index != builder->count - 1u)) {
++        return true;
++    }
++    breeze_node_metadata_t* entry = metadata_entry(builder);
++    if (!entry) {
++        return false;
++    }
++    entry->id = id;
++    return true;
++}
++
++static breeze_error_t copy_metadata_to_tree(const breeze_builder_t* builder, breeze_tree_t* tree)
++{
++    size_t count = 0;
++    size_t names_size = 0;
++    for (size_t i = 0; i < builder->metadata_count; ++i) {
++        const breeze_node_metadata_t* entry = &builder->metadata[i];
++        if (!entry->name && entry->id == 0) {
++            continue;
++        }
++        ++count;
++        if (entry->name) {
++            const size_t length = strlen(entry->name);
++            if (length >= SIZE_MAX - names_size) {
++                return BREEZE_ERROR_OVERFLOW;
++            }
++            names_size += length + 1u;
++        }
++    }
++    if (count == 0) {
++        return BREEZE_ERROR_NONE;
++    }
++    if (count > (SIZE_MAX - sizeof(breeze_tree_metadata_t)) / sizeof(breeze_node_metadata_t)) {
++        return BREEZE_ERROR_OVERFLOW;
++    }
++    const size_t base = sizeof(breeze_tree_metadata_t) + count * sizeof(breeze_node_metadata_t);
++    if (names_size > SIZE_MAX - base) {
++        return BREEZE_ERROR_OVERFLOW;
++    }
++    breeze_tree_metadata_t* metadata = malloc(base + names_size);
++    if (!metadata) {
++        return BREEZE_ERROR_OUT_OF_MEMORY;
++    }
++    metadata->count = count;
++    metadata->size = base + names_size;
++    char* names = (char*)metadata + base;
++    size_t next = 0;
++    for (size_t i = 0; i < builder->metadata_count; ++i) {
++        const breeze_node_metadata_t* entry = &builder->metadata[i];
++        if (!entry->name && entry->id == 0) {
++            continue;
++        }
++        metadata->entries[next] = *entry;
++        if (entry->name) {
++            const size_t size = strlen(entry->name) + 1u;
++            memcpy(names, entry->name, size);
++            metadata->entries[next].name = names;
++            names += size;
++        }
++        ++next;
++    }
++    tree->metadata = metadata;
++    return BREEZE_ERROR_NONE;
++}
++
+ void breeze_builder_destroy(breeze_builder_t* builder)
+ {
+     if (builder) {
+         clear_owned(builder);
++        clear_metadata(builder);
++        free(builder->metadata);
+         free(builder->nodes);
+         free(builder);
+     }
+@@ -163,6 +321,7 @@ void breeze_builder_reset(breeze_builder_t* builder)
+ {
+     if (builder) {
+         clear_owned(builder);
++        clear_metadata(builder);
+         builder->count = 0;
+         builder->depth = 0;
+         builder->error = BREEZE_ERROR_NONE;
+@@ -515,5 +674,12 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
+         return NULL;
+     }
+ 
++    const breeze_error_t metadata_error = copy_metadata_to_tree(builder, tree);
++    if (metadata_error != BREEZE_ERROR_NONE) {
++        breeze_tree_destroy(tree);
++        breeze_builder_fail(builder, metadata_error);
++        return NULL;
++    }
++
+     return tree;
+ }
+diff --git a/src/inspect.c b/src/inspect.c
+index 5ef7859..3cf03d0 100644
+--- a/src/inspect.c
++++ b/src/inspect.c
+@@ -85,6 +85,22 @@ breeze_error_t breeze_tree_inspect_node(
+             return BREEZE_ERROR_UNSUPPORTED_NODE;
+     }
+ 
++    if (tree->metadata) {
++        size_t first = 0;
++        size_t end = tree->metadata->count;
++        while (first < end) {
++            const size_t middle = first + (end - first) / 2u;
++            if (tree->metadata->entries[middle].index < index) {
++                first = middle + 1u;
++            } else {
++                end = middle;
++            }
++        }
++        if (first < tree->metadata->count && tree->metadata->entries[first].index == index) {
++            result.name = tree->metadata->entries[first].name;
++            result.id = tree->metadata->entries[first].id;
++        }
++    }
+     *info = result;
+     return BREEZE_ERROR_NONE;
+ }
+diff --git a/src/tree.c b/src/tree.c
+index bb16571..840c0c5 100644
+--- a/src/tree.c
++++ b/src/tree.c
+@@ -414,6 +414,7 @@ breeze_error_t breeze_tree_create(
+     tree->stateful_node_count = 0;
+     tree->owned_parameters = NULL;
+     tree->owned_parameters_size = 0;
++    tree->metadata = NULL;
+ 
+     const breeze_error_t layout_error = calculate_state_layout(tree);
+     if (layout_error != BREEZE_ERROR_NONE) {
+@@ -436,6 +437,7 @@ void breeze_tree_destroy(breeze_tree_t* tree)
+     if (!tree) {
+         return;
+     }
++    free(tree->metadata);
+     free(tree->owned_parameters);
+     free(tree->stateful_nodes);
+     free(tree->nodes);
+diff --git a/src/tree.h b/src/tree.h
+index 156920d..f613505 100644
+--- a/src/tree.h
++++ b/src/tree.h
+@@ -85,6 +85,18 @@ typedef struct {
+     } data;
+ } breeze_node_t;
+ 
++typedef struct {
++    size_t index;
++    uint64_t id;
++    const char* name;
++} breeze_node_metadata_t;
++
++typedef struct {
++    size_t count;
++    size_t size;
++    breeze_node_metadata_t entries[];
++} breeze_tree_metadata_t;
++
+ struct breeze_tree {
+     breeze_node_t* nodes;
+     size_t node_count;
+@@ -97,6 +109,7 @@ struct breeze_tree {
+     size_t stateful_node_count;
+     void* owned_parameters;
+     size_t owned_parameters_size;
++    breeze_tree_metadata_t* metadata;
+ };
+ 
+ breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);
+diff --git a/tests/test_inspect.c b/tests/test_inspect.c
+index 6510f3a..4d98b48 100644
+--- a/tests/test_inspect.c
++++ b/tests/test_inspect.c
+@@ -2,6 +2,8 @@
+ #include "breeze_inspect.h"
+ #include "breeze_std.h"
+ #include "unity.h"
++#include "tree.h"
++#include <string.h>
+ 
+ static breeze_builder_t* builder;
+ static breeze_tree_t* tree;
+@@ -182,6 +184,110 @@ static void test_standard_behavior_is_action(void)
+     TEST_ASSERT_EQUAL_UINT(0, calls);
+ }
+ 
++static void test_metadata_ownership(void)
++{
++    char name[] = "Guard";
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, name));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, UINT64_MAX));
++    name[0] = 'X';
++    leaf();
++    leaf();
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Old"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "New"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 42));
++    end();
++    /* end() does not change the last appended node. */
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 43));
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    breeze_tree_t* second = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(second);
++    breeze_builder_reset(builder);
++    breeze_node_info_t root = inspect(0, BREEZE_INSPECT_SEQUENCE, 3);
++    TEST_ASSERT_EQUAL_STRING("Guard", root.name);
++    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, root.id);
++    breeze_node_info_t blank = inspect(1, BREEZE_INSPECT_CONDITION, 2);
++    TEST_ASSERT_NULL(blank.name);
++    TEST_ASSERT_EQUAL_UINT64(0, blank.id);
++    breeze_node_info_t last = inspect(2, BREEZE_INSPECT_CONDITION, 3);
++    TEST_ASSERT_EQUAL_STRING("New", last.name);
++    TEST_ASSERT_EQUAL_UINT64(43, last.id);
++    TEST_ASSERT_EQUAL_UINT64(2, tree->metadata->count);
++    breeze_node_info_t other;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(second, 0, &other));
++    TEST_ASSERT_TRUE(root.name != other.name);
++    breeze_tree_destroy(tree);
++    tree = second;
++    TEST_ASSERT_EQUAL_STRING("Guard", other.name);
++}
++
++static void test_metadata_clear_and_growth(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Remove"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 1));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 0));
++    for (size_t i = 0; i < 40; ++i) {
++        leaf();
++        TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, i + 1));
++        if (i % 2u == 0) {
++            TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, ""));
++        }
++    }
++    end();
++    build();
++    TEST_ASSERT_EQUAL_UINT64(40, tree->metadata->count);
++    TEST_ASSERT_NULL(inspect(0, BREEZE_INSPECT_SEQUENCE, 41).name);
++    for (size_t i = 0; i < 40; ++i) {
++        breeze_node_info_t info = inspect(i + 1, BREEZE_INSPECT_CONDITION, i + 2);
++        TEST_ASSERT_EQUAL_UINT64(i + 1, info.id);
++        if (i % 2u == 0) {
++            TEST_ASSERT_EQUAL_STRING("", info.name);
++        } else {
++            TEST_ASSERT_NULL(info.name);
++        }
++    }
++}
++
++static void test_metadata_optional_and_invalid(void)
++{
++    TEST_ASSERT_FALSE(breeze_builder_set_node_name(NULL, "No"));
++    TEST_ASSERT_FALSE(breeze_builder_set_node_id(builder, 1));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE, breeze_builder_get_error(builder));
++    TEST_ASSERT_FALSE(breeze_builder_set_node_name(builder, "No"));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_wait_until(builder, &(breeze_std_predicate_t){.predicate = condition}));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "WaitUntil"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 0));
++    build();
++    TEST_ASSERT_NULL(tree->metadata);
++    TEST_ASSERT_NULL(inspect(0, BREEZE_INSPECT_ACTION, 1).name);
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++static void test_metadata_does_not_change_execution(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 7));
++    leaf();
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Check"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, 7));
++    end();
++    build();
++    TEST_ASSERT_EQUAL_UINT64(7, inspect(0, BREEZE_INSPECT_SEQUENCE, 2).id);
++    TEST_ASSERT_EQUAL_UINT64(7, inspect(1, BREEZE_INSPECT_CONDITION, 2).id);
++    breeze_instance_t* instance = breeze_instance_create(tree, NULL);
++    TEST_ASSERT_NOT_NULL(instance);
++    breeze_status_t status = BREEZE_FAILURE;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_SUCCESS, status);
++    TEST_ASSERT_EQUAL_UINT(1, calls);
++    breeze_instance_destroy(instance);
++}
++
+ int main(void)
+ {
+     UNITY_BEGIN();
+@@ -190,5 +296,9 @@ int main(void)
+     RUN_TEST(test_configured_decorators);
+     RUN_TEST(test_invalid_arguments);
+     RUN_TEST(test_standard_behavior_is_action);
++    RUN_TEST(test_metadata_ownership);
++    RUN_TEST(test_metadata_clear_and_growth);
++    RUN_TEST(test_metadata_optional_and_invalid);
++    RUN_TEST(test_metadata_does_not_change_execution);
+     return UNITY_END();
+ }
+diff --git a/tests/test_owned_oom.c b/tests/test_owned_oom.c
+index c8d9420..e48d9ce 100644
+--- a/tests/test_owned_oom.c
++++ b/tests/test_owned_oom.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ /* Linux test-only allocator interposition; no production hooks required. */
+ #include "breeze.h"
++#include "breeze_inspect.h"
+ #include "unity.h"
+ 
+ #include <stdlib.h>
+@@ -103,10 +104,52 @@ static void test_build_allocation_failures(void)
+     }
+ }
+ 
++static void test_metadata_allocation_failures(void)
++{
++    const bool value = true;
++    for (size_t i = 0; i < 2; ++i) {
++        breeze_builder_t* builder = breeze_builder_create();
++        TEST_ASSERT_NOT_NULL(builder);
++        TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &value));
++        remaining = i;
++        armed = true;
++        const bool ok = breeze_builder_set_node_name(builder, "Name");
++        armed = false;
++        TEST_ASSERT_FALSE(ok);
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OUT_OF_MEMORY, breeze_builder_get_error(builder));
++        TEST_ASSERT_NULL(breeze_builder_build(builder));
++        breeze_builder_reset(builder);
++        TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &value));
++        TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Recovered"));
++        breeze_tree_t* tree = breeze_builder_build(builder);
++        TEST_ASSERT_NOT_NULL(tree);
++        breeze_tree_destroy(tree);
++        breeze_builder_destroy(builder);
++    }
++    breeze_builder_t* builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &value, sizeof(value)));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Name"));
++    /* Header, nodes, owned parameters, then metadata block. */
++    remaining = 3;
++    armed = true;
++    breeze_tree_t* tree = breeze_builder_build(builder);
++    armed = false;
++    TEST_ASSERT_NULL(tree);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_OUT_OF_MEMORY, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &value));
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
+ int main(void)
+ {
+     UNITY_BEGIN();
+     RUN_TEST(test_append_allocation_failures);
+     RUN_TEST(test_build_allocation_failures);
++    RUN_TEST(test_metadata_allocation_failures);
+     return UNITY_END();
+ }

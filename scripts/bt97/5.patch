@@ -1,0 +1,849 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 49c5a3e..341ab17 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -50,6 +50,7 @@ add_library(breeze STATIC
+     src/std.c
+     src/inspect.c
+     src/trace.c
++    src/visualize.c
+ )
+ 
+ add_library(breeze::breeze ALIAS breeze)
+diff --git a/docs/VISUALIZATION.md b/docs/VISUALIZATION.md
+new file mode 100644
+index 0000000..8ccaa45
+--- /dev/null
++++ b/docs/VISUALIZATION.md
+@@ -0,0 +1,99 @@
++# Visualization
++
++`breeze_visualize.h` provides read-only text and Graphviz DOT formatting of
++finalized definitions and quiescent instances. It works with tracing enabled
++or disabled, and uses only the public inspection interfaces. Graphviz is an
++optional external tool, not a library or build dependency.
++
++## API
++
++```c
++#include <breeze_visualize.h>
++#include <stdio.h>
++
++static bool write_file(void* context, const char* data, size_t size)
++{
++    return fwrite(data, 1, size, context) == size;
++}
++
++/* After a successful tick, or at another quiescent point: */
++/* breeze_instance_visualize(instance, BREEZE_VISUALIZE_TEXT,
++ *     write_file, stdout); */
++/* breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT,
++ *     write_file, stdout); */
++```
++
++Both functions return `breeze_error_t`. A writer returning false stops output
++immediately and produces `BREEZE_ERROR_WRITE_FAILED`. Output can be partial on
++failure; there is no rollback. Check `fflush`/`fclose` separately for buffered
++I/O errors. Null inputs and unknown formats are rejected before output, as is
++instance visualization during a tick or cancellation (`BREEZE_ERROR_BUSY`).
++
++The writer receives borrowed byte chunks, not NUL-terminated strings. A chunk
++is valid only during the callback; chunks can split UTF-8 sequences. The
++writer must not mutate, tick, abort or destroy the inspected objects. Keep
++objects alive and externally synchronize all access for the complete call,
++including callbacks. Visualization does not lock the instance or make a
++copy of the entire tree. It does not invoke behavior callbacks, clock providers,
++random providers or the execution trace sink.
++
++## Example
++
++```sh
++cmake -S . -B build/visualize -DBREEZE_BUILD_EXAMPLES=ON
++cmake --build build/visualize --parallel
++./build/visualize/examples/breeze_visualize
++./build/visualize/examples/breeze_visualize --dot > combat.dot
++dot -Tsvg combat.dot -o combat.svg
++```
++
++Actual text output:
++
++```text
++[0] MemorySequence "Combat" | running child=1
++  [1] Parallel ALL "PrepareAttack" | children=2 [current child]
++    [2] Condition "EnemyVisible" [cached SUCCESS]
++    [3] Timeout(5) "AttackBudget" | evaluated=1 [cached RUNNING]
++      [4] Action "Attack" | active
++```
++
++DOT uses preorder indices for graph identifiers (`n0`, `n1`, ...), so duplicate
++application IDs and names do not merge vertices. `ordering=out` requests sibling
++order preservation. Active actions are shaded green. Composite cursor and
++Parallel cache information appear as incoming edge labels. Names are quoted;
++quotes, backslashes and ASCII control characters are escaped. Non-ASCII name
++bytes are preserved; use UTF-8 names for Graphviz. Numeric formatting follows
++standard C printf formatting and the caller's current locale. Text indentation
++uses spaces rather than requiring a Unicode-capable terminal.
++
++## What the display means
++
++- The definition view reports kind, policies, limits, optional name and ID,
++  and nonzero application action-state size/alignment.
++- The instance view additionally reports retained action activation, composite
++  cursors, Parallel caches, repetition/timeout progress and cooldown history.
++- Cached SUCCESS/FAILURE/RUNNING is a Parallel parent's retained child result,
++  not a global historical status for the child. A reset cache is PENDING.
++- A timed decorator shows observed elapsed time based on stored samples. A
++  retained cooldown may already have expired since its last evaluation.
++- An inactive action may have succeeded, failed, been cancelled, or never run.
++- Standard behaviors remain ordinary actions/conditions; names are optional,
++  and private parameters are not interpreted by the visualizer.
++
++The formatter does not consume tracing events. Historical statuses, event
++ordering, timelines and application-specific state require an application-side
++trace collector or separate tooling. This is intentionally not a live debugger.
++
++## Cost and limits
++
++The formatter has no explicit heap allocation and writes incrementally using
++bounded stack buffers. It does not impose tree, node or instance storage
++requirements or modify the runtime dispatch. A writer or the C library may
++allocate internally. Traversal visits every node and direct edge once; named
++metadata lookup costs O(log M) per node for M annotated nodes. Text output also
++requires indentation proportional to node depth. Name processing is linear in
++name length. Recursion is bounded by Breeze's validated tree depth limit.
++The writer must concatenate chunks in order; do not assume one chunk per line.
++
++The new Unity test suite and example are built with the existing test/example
++options. Graphviz itself is not required to run CTest.
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index c60ffe6..000e58b 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -21,3 +21,13 @@ endif()
+ if(BREEZE_BUILD_TESTS)
+     add_test(NAME example_advanced_guard COMMAND breeze_advanced_guard)
+ endif()
++
++add_executable(breeze_visualize visualize.c)
++target_link_libraries(breeze_visualize PRIVATE breeze::breeze)
++breeze_configure_target(breeze_visualize)
++if(BREEZE_ENABLE_LTO)
++    set_property(TARGET breeze_visualize PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
++endif()
++if(BREEZE_BUILD_TESTS)
++    add_test(NAME example_visualize COMMAND breeze_visualize)
++endif()
+diff --git a/examples/visualize.c b/examples/visualize.c
+new file mode 100644
+index 0000000..f9c7fca
+--- /dev/null
++++ b/examples/visualize.c
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_visualize.h"
++
++#include <stdio.h>
++#include <string.h>
++
++static bool visible(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    return true;
++}
++
++static breeze_status_t attack(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    (void)state;
++    return BREEZE_RUNNING;
++}
++
++static bool write_file(void* context, const char* data, size_t size)
++{
++    return fwrite(data, 1, size, context) == size;
++}
++
++int main(int argc, char** argv)
++{
++    const bool dot = argc == 2 && strcmp(argv[1], "--dot") == 0;
++    if (argc > 2 || (argc == 2 && !dot)) {
++        fprintf(stderr, "Usage: %s [--dot]\n", argv[0]);
++        return 1;
++    }
++    breeze_builder_t* builder = breeze_builder_create();
++    if (!builder) {
++        return 1;
++    }
++    const breeze_action_desc_t desc = {.tick = attack};
++    const bool ok = breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY)
++        && breeze_builder_set_node_name(builder, "Combat")
++        && breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL)
++        && breeze_builder_set_node_name(builder, "PrepareAttack")
++        && breeze_builder_condition(builder, visible, NULL)
++        && breeze_builder_set_node_name(builder, "EnemyVisible")
++        && breeze_builder_timeout(builder, 5)
++        && breeze_builder_set_node_name(builder, "AttackBudget")
++        && breeze_builder_action(builder, &desc)
++        && breeze_builder_set_node_name(builder, "Attack")
++        && breeze_builder_end(builder)
++        && breeze_builder_end(builder)
++        && breeze_builder_end(builder);
++    breeze_tree_t* tree = ok ? breeze_builder_build(builder) : NULL;
++    breeze_builder_destroy(builder);
++    if (!tree) {
++        return 1;
++    }
++    breeze_instance_t* instance = breeze_instance_create(tree, NULL);
++    breeze_status_t status;
++    bool success = instance && breeze_tick(instance, &status) == BREEZE_ERROR_NONE
++        && status == BREEZE_RUNNING
++        && breeze_instance_visualize(instance, dot ? BREEZE_VISUALIZE_DOT : BREEZE_VISUALIZE_TEXT,
++            write_file, stdout) == BREEZE_ERROR_NONE;
++    if (fflush(stdout) != 0) {
++        success = false;
++    }
++    breeze_instance_destroy(instance);
++    breeze_tree_destroy(tree);
++    return success ? 0 : 1;
++}
+diff --git a/include/breeze.h b/include/breeze.h
+index 53c7f13..c068713 100644
+--- a/include/breeze.h
++++ b/include/breeze.h
+@@ -52,6 +52,7 @@ typedef enum {
+     BREEZE_ERROR_INVALID_STATUS,
+     BREEZE_ERROR_BUSY,
+     BREEZE_ERROR_UNSUPPORTED_FEATURE,
++    BREEZE_ERROR_WRITE_FAILED,
+ } breeze_error_t;
+ 
+ /* Application-controlled simulation clock, in seconds. */
+diff --git a/include/breeze_visualize.h b/include/breeze_visualize.h
+new file mode 100644
+index 0000000..6a2000c
+--- /dev/null
++++ b/include/breeze_visualize.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_VISUALIZE_H
++#define BREEZE_VISUALIZE_H
++
++#include "breeze_inspect.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum {
++    BREEZE_VISUALIZE_TEXT,
++    BREEZE_VISUALIZE_DOT,
++} breeze_visualize_format_t;
++
++/* Synchronous output chunks, not necessarily NUL-terminated. Return false
++ * to stop. The caller must keep the tree/instance quiescent and alive for
++ * the whole operation, including writer callbacks. Copy chunks if needed;
++ * data is valid only during the callback. Chunks may split UTF-8 sequences.
++ * Writers must not tick, abort, mutate or destroy the inspected objects. */
++typedef bool (*breeze_visualize_write_fn)(void* context, const char* data, size_t size);
++
++/* No library allocation or behavior callbacks. Output may be partial on
++ * error, including BREEZE_ERROR_WRITE_FAILED. Names are escaped. */
++breeze_error_t breeze_tree_visualize(
++    const breeze_tree_t* tree,
++    breeze_visualize_format_t format,
++    breeze_visualize_write_fn write,
++    void* context
++);
++
++/* A snapshot of retained state, not historical evaluation results or live
++ * clock readings. Returns BUSY before writing if the instance is busy. */
++breeze_error_t breeze_instance_visualize(
++    const breeze_instance_t* instance,
++    breeze_visualize_format_t format,
++    breeze_visualize_write_fn write,
++    void* context
++);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* BREEZE_VISUALIZE_H */
+diff --git a/src/breeze.c b/src/breeze.c
+index 0ff4005..870eec5 100644
+--- a/src/breeze.c
++++ b/src/breeze.c
+@@ -31,6 +31,8 @@ const char* breeze_error_string(breeze_error_t error)
+             return "Instance is busy";
+         case BREEZE_ERROR_UNSUPPORTED_FEATURE:
+             return "Unsupported feature";
++        case BREEZE_ERROR_WRITE_FAILED:
++            return "Output write failed";
+         default:
+             return "Unknown error";
+     }
+diff --git a/src/visualize.c b/src/visualize.c
+new file mode 100644
+index 0000000..ce1c4a9
+--- /dev/null
++++ b/src/visualize.c
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_visualize.h"
++
++#include <inttypes.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++
++typedef struct {
++    const breeze_tree_t* tree;
++    const breeze_instance_t* instance;
++    breeze_visualize_format_t format;
++    breeze_visualize_write_fn write;
++    void* context;
++    breeze_error_t error;
++} visualizer_t;
++
++static void emit(visualizer_t* v, const char* text, size_t size)
++{
++    if (v->error == BREEZE_ERROR_NONE && size != 0 && !v->write(v->context, text, size)) {
++        v->error = BREEZE_ERROR_WRITE_FAILED;
++    }
++}
++
++static void literal(visualizer_t* v, const char* text)
++{
++    emit(v, text, strlen(text));
++}
++
++static void format(visualizer_t* v, const char* fmt, ...)
++{
++    if (v->error != BREEZE_ERROR_NONE) {
++        return;
++    }
++    char buffer[256];
++    va_list args;
++    va_start(args, fmt);
++    const int n = vsnprintf(buffer, sizeof(buffer), fmt, args);
++    va_end(args);
++    if (n < 0 || (size_t)n >= sizeof(buffer)) {
++        v->error = BREEZE_ERROR_OVERFLOW;
++        return;
++    }
++    emit(v, buffer, (size_t)n);
++}
++
++/* Quote names as text or as content within a DOT quoted label. Control
++ * characters are rendered literally as escape notation, not raw bytes. */
++static void name(visualizer_t* v, const char* text)
++{
++    for (; *text && v->error == BREEZE_ERROR_NONE; ++text) {
++        const unsigned char c = (unsigned char)*text;
++        if (c == '"' || c == '\\') {
++            literal(v, "\\");
++            emit(v, text, 1);
++        } else if (c < 32u || c == 127u) {
++            literal(v, v->format == BREEZE_VISUALIZE_DOT ? "\\\\" : "\\");
++            format(v, "x%02X", (unsigned)c);
++        } else {
++            emit(v, text, 1);
++        }
++    }
++}
++
++static const char* kind_name(const breeze_node_info_t* info)
++{
++    switch (info->kind) {
++        case BREEZE_INSPECT_ACTION: return "Action";
++        case BREEZE_INSPECT_CONDITION: return "Condition";
++        case BREEZE_INSPECT_SEQUENCE:
++            return info->config.composite_policy == BREEZE_COMPOSITE_MEMORY
++                ? "MemorySequence" : "ReactiveSequence";
++        case BREEZE_INSPECT_SELECTOR:
++            return info->config.composite_policy == BREEZE_COMPOSITE_MEMORY
++                ? "MemorySelector" : "ReactiveSelector";
++        case BREEZE_INSPECT_PARALLEL:
++            return info->config.parallel_policy == BREEZE_PARALLEL_ALL
++                ? "Parallel ALL" : "Parallel ANY";
++        case BREEZE_INSPECT_INVERTER: return "Inverter";
++        case BREEZE_INSPECT_SUCCEEDER: return "Succeeder";
++        case BREEZE_INSPECT_FAILER: return "Failer";
++        case BREEZE_INSPECT_REPEAT: return "Repeat";
++        case BREEZE_INSPECT_RETRY: return "Retry";
++        case BREEZE_INSPECT_TIMEOUT: return "Timeout";
++        case BREEZE_INSPECT_TIMEOUT_TIME: return "TimeoutTime";
++        case BREEZE_INSPECT_COOLDOWN: return "Cooldown";
++        case BREEZE_INSPECT_COOLDOWN_TIME: return "CooldownTime";
++        case BREEZE_INSPECT_REPEAT_FOREVER: return "RepeatForever";
++        case BREEZE_INSPECT_REPEAT_UNTIL_FAILURE: return "RepeatUntilFailure";
++        case BREEZE_INSPECT_RETRY_UNTIL_SUCCESS: return "RetryUntilSuccess";
++    }
++    return "Unknown";
++}
++
++static void configuration(visualizer_t* v, const breeze_node_info_t* info)
++{
++    switch (info->kind) {
++        case BREEZE_INSPECT_ACTION:
++            if (info->config.action.state_size != 0) {
++                format(v, "(state=%zu, align=%zu)",
++                    info->config.action.state_size, info->config.action.state_alignment);
++            }
++            break;
++        case BREEZE_INSPECT_REPEAT:
++        case BREEZE_INSPECT_RETRY:
++        case BREEZE_INSPECT_TIMEOUT:
++        case BREEZE_INSPECT_COOLDOWN:
++            format(v, "(%zu)", info->config.count);
++            break;
++        case BREEZE_INSPECT_TIMEOUT_TIME:
++        case BREEZE_INSPECT_COOLDOWN_TIME:
++            format(v, "(%.17g s)", info->config.duration);
++            break;
++        default:
++            break;
++    }
++}
++
++static void state_label(visualizer_t* v, const breeze_node_state_info_t* s)
++{
++    switch (s->kind) {
++        case BREEZE_INSPECT_STATE_NONE: break;
++        case BREEZE_INSPECT_STATE_ACTION:
++            literal(v, s->state.action_active ? "active" : "inactive");
++            break;
++        case BREEZE_INSPECT_STATE_COMPOSITE:
++            if (s->state.running_child == SIZE_MAX) {
++                literal(v, "no running child");
++            } else {
++                format(v, "running child=%zu", s->state.running_child);
++            }
++            break;
++        case BREEZE_INSPECT_STATE_PARALLEL:
++            format(v, "children=%zu", s->state.parallel_child_count);
++            break;
++        case BREEZE_INSPECT_STATE_REPETITION:
++            format(v, "completed=%zu", s->state.completed);
++            break;
++        case BREEZE_INSPECT_STATE_TIMEOUT:
++            format(v, "evaluated=%zu", s->state.evaluated);
++            break;
++        case BREEZE_INSPECT_STATE_TIMEOUT_TIME:
++            if (s->state.timeout_time.active) {
++                format(v, "active; observed elapsed=%.17g s",
++                    s->state.timeout_time.previous - s->state.timeout_time.started);
++            } else {
++                literal(v, "inactive");
++            }
++            break;
++        case BREEZE_INSPECT_STATE_COOLDOWN:
++            format(v, "blocked visits remaining=%zu", s->state.remaining);
++            break;
++        case BREEZE_INSPECT_STATE_COOLDOWN_TIME:
++            if (s->state.cooldown_time.cooling) {
++                format(v, "cooldown retained; observed elapsed=%.17g s",
++                    s->state.cooldown_time.previous - s->state.cooldown_time.started);
++            } else {
++                literal(v, s->state.cooldown_time.running ? "child running" : "no retained cooldown");
++            }
++            break;
++    }
++}
++
++static const char* cached_label(breeze_inspect_child_state_t state)
++{
++    switch (state) {
++        case BREEZE_INSPECT_CHILD_PENDING: return "cached PENDING";
++        case BREEZE_INSPECT_CHILD_RUNNING: return "cached RUNNING";
++        case BREEZE_INSPECT_CHILD_SUCCESS: return "cached SUCCESS";
++        case BREEZE_INSPECT_CHILD_FAILURE: return "cached FAILURE";
++    }
++    return "unknown cache";
++}
++
++/* Return exclusive subtree end, so a complete walk inspects each node once. */
++static size_t visit(visualizer_t* v, size_t index, size_t depth, const char* incoming)
++{
++    breeze_node_info_t info;
++    breeze_node_state_info_t state = {0};
++    v->error = breeze_tree_inspect_node(v->tree, index, &info);
++    if (v->error == BREEZE_ERROR_NONE && v->instance) {
++        v->error = breeze_instance_inspect_node(v->instance, index, &state);
++    }
++    if (v->error != BREEZE_ERROR_NONE) {
++        return index;
++    }
++    const bool dot = v->format == BREEZE_VISUALIZE_DOT;
++    if (dot) {
++        format(v, "  n%zu [label=\"", index);
++    } else {
++        for (size_t i = 0; i < depth; ++i) {
++            literal(v, "  ");
++        }
++    }
++    format(v, "[%zu] %s", index, kind_name(&info));
++    configuration(v, &info);
++    if (info.name) {
++        literal(v, dot ? "\\n\\\"" : " \"");
++        name(v, info.name);
++        literal(v, dot ? "\\\"" : "\"");
++    }
++    if (info.id) {
++        format(v, " id=%" PRIu64, info.id);
++    }
++    if (v->instance && state.kind != BREEZE_INSPECT_STATE_NONE) {
++        literal(v, dot ? "\\n" : " | ");
++        state_label(v, &state);
++    }
++    if (dot) {
++        literal(v, "\"");
++        if (v->instance && state.kind == BREEZE_INSPECT_STATE_ACTION && state.state.action_active) {
++            literal(v, ", style=filled, fillcolor=\"palegreen\"");
++        }
++        literal(v, "];\n");
++    } else {
++        if (incoming) {
++            format(v, " [%s]", incoming);
++        }
++        literal(v, "\n");
++    }
++    size_t ordinal = 0;
++    for (size_t child = index + 1; child < info.subtree_end && v->error == BREEZE_ERROR_NONE; ++ordinal) {
++        const char* edge = NULL;
++        if (v->instance && state.kind == BREEZE_INSPECT_STATE_COMPOSITE && state.state.running_child == child) {
++            edge = "current child";
++        } else if (v->instance && state.kind == BREEZE_INSPECT_STATE_PARALLEL) {
++            breeze_inspect_child_state_t cached;
++            v->error = breeze_instance_inspect_parallel_child(v->instance, index, ordinal, &cached);
++            if (v->error != BREEZE_ERROR_NONE) {
++                break;
++            }
++            edge = cached_label(cached);
++        }
++        if (dot) {
++            format(v, "  n%zu -> n%zu", index, child);
++            if (edge) {
++                format(v, " [label=\"%s\"]", edge);
++            }
++            literal(v, ";\n");
++        }
++        if (v->error == BREEZE_ERROR_NONE) {
++            child = visit(v, child, depth + 1, edge);
++        }
++    }
++    return info.subtree_end;
++}
++
++static breeze_error_t visualize(
++    const breeze_tree_t* tree,
++    const breeze_instance_t* instance,
++    breeze_visualize_format_t output_format,
++    breeze_visualize_write_fn write,
++    void* context
++)
++{
++    if (!tree || !write || (output_format != BREEZE_VISUALIZE_TEXT && output_format != BREEZE_VISUALIZE_DOT)) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++    if (instance) {
++        breeze_node_state_info_t root;
++        const breeze_error_t error = breeze_instance_inspect_node(instance, 0, &root);
++        if (error != BREEZE_ERROR_NONE) {
++            return error;
++        }
++    }
++    visualizer_t v = {tree, instance, output_format, write, context, BREEZE_ERROR_NONE};
++    if (output_format == BREEZE_VISUALIZE_DOT) {
++        literal(&v, "digraph Breeze {\n  graph [ordering=out];\n  node [shape=box];\n");
++    }
++    if (v.error == BREEZE_ERROR_NONE) {
++        (void)visit(&v, 0, 0, NULL);
++    }
++    if (output_format == BREEZE_VISUALIZE_DOT) {
++        literal(&v, "}\n");
++    }
++    return v.error;
++}
++
++breeze_error_t breeze_tree_visualize(
++    const breeze_tree_t* tree,
++    breeze_visualize_format_t output_format,
++    breeze_visualize_write_fn write,
++    void* context
++)
++{
++    return visualize(tree, NULL, output_format, write, context);
++}
++
++breeze_error_t breeze_instance_visualize(
++    const breeze_instance_t* instance,
++    breeze_visualize_format_t output_format,
++    breeze_visualize_write_fn write,
++    void* context
++)
++{
++    if (!instance) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++    return visualize(breeze_instance_get_tree(instance), instance, output_format, write, context);
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bd4629f..b73ff77 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -54,3 +54,5 @@ breeze_add_test(test_inspect test_inspect.c)
+ breeze_add_test(test_instance_inspect test_instance_inspect.c)
+ 
+ breeze_add_test(test_trace test_trace.c)
++
++breeze_add_test(test_visualize test_visualize.c)
+diff --git a/tests/test_visualize.c b/tests/test_visualize.c
+new file mode 100644
+index 0000000..2fc004d
+--- /dev/null
++++ b/tests/test_visualize.c
+@@ -0,0 +1,242 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_visualize.h"
++#include "unity.h"
++
++#include <string.h>
++
++static breeze_builder_t* builder;
++static breeze_tree_t* tree;
++static breeze_instance_t* instance;
++static char output[16384];
++static size_t used;
++static size_t writes;
++static size_t fail_at;
++static unsigned calls;
++static bool check_busy;
++static double now;
++static unsigned clock_calls;
++
++static bool write_output(void* context, const char* data, size_t size)
++{
++    (void)context;
++    ++writes;
++    if (writes == fail_at || size >= sizeof(output) - used) {
++        return false;
++    }
++    memcpy(output + used, data, size);
++    used += size;
++    output[used] = '\0';
++    return true;
++}
++
++static void clear_output(void)
++{
++    used = writes = fail_at = 0;
++    output[0] = '\0';
++}
++
++void setUp(void)
++{
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    tree = NULL;
++    instance = NULL;
++    calls = clock_calls = 0;
++    now = 0.0;
++    check_busy = false;
++    clear_output();
++}
++
++void tearDown(void)
++{
++    breeze_instance_destroy(instance);
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
++static bool condition(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    ++calls;
++    return true;
++}
++
++static breeze_status_t action(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    (void)state;
++    ++calls;
++    if (check_busy) {
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_BUSY,
++            breeze_instance_visualize(instance, BREEZE_VISUALIZE_DOT, write_output, NULL));
++        TEST_ASSERT_EQUAL_UINT(0, writes);
++    }
++    return BREEZE_RUNNING;
++}
++
++static double clock_seconds(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    ++clock_calls;
++    return now;
++}
++
++static const breeze_action_desc_t desc = {.tick = action};
++
++static void build(void)
++{
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    instance = breeze_instance_create(tree, NULL);
++    TEST_ASSERT_NOT_NULL(instance);
++}
++
++static void test_structure_and_escaping(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "Guard\"\\\n\033"));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_id(builder, UINT64_MAX));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 3));
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_tree_visualize(tree, BREEZE_VISUALIZE_TEXT, write_output, NULL));
++    TEST_ASSERT_EQUAL_STRING("[0] MemorySequence \"Guard\\\"\\\\\\x0A\\x1B\" id=18446744073709551615\n"
++        "  [1] Condition\n  [2] Timeout(3)\n    [3] Action\n", output);
++    clear_output();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT, write_output, NULL));
++    TEST_ASSERT_NOT_NULL(strstr(output, "n0 -> n1;"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "n0 -> n2;"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "n2 -> n3;"));
++    TEST_ASSERT_NULL(strstr(output, "n0 -> n3;"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "\\\\x0A\\\\x1B"));
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++static void test_instance_and_busy(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    breeze_status_t status;
++    check_busy = true;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_instance_visualize(instance, BREEZE_VISUALIZE_TEXT, write_output, NULL));
++    TEST_ASSERT_NOT_NULL(strstr(output, "running child=2"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "[current child]"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "[3] Condition [cached SUCCESS]"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "[4] Action | active [cached RUNNING]"));
++    TEST_ASSERT_EQUAL_UINT(3, calls);
++    clear_output();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_instance_visualize(instance, BREEZE_VISUALIZE_DOT, write_output, NULL));
++    TEST_ASSERT_NOT_NULL(strstr(output, "n2 -> n3 [label=\"cached SUCCESS\"]"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "fillcolor=\"palegreen\""));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    clear_output();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_instance_visualize(instance, BREEZE_VISUALIZE_TEXT, write_output, NULL));
++    TEST_ASSERT_NOT_NULL(strstr(output, "[4] Action | inactive [cached PENDING]"));
++}
++
++static void test_writer_failure_and_arguments(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    build();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT,
++        breeze_tree_visualize(NULL, BREEZE_VISUALIZE_TEXT, write_output, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT,
++        breeze_instance_visualize(NULL, BREEZE_VISUALIZE_TEXT, write_output, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT,
++        breeze_tree_visualize(tree, (breeze_visualize_format_t)100, write_output, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT,
++        breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT, NULL, NULL));
++    TEST_ASSERT_EQUAL_UINT(0, writes);
++    fail_at = 2;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_WRITE_FAILED,
++        breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT, write_output, NULL));
++    TEST_ASSERT_EQUAL_UINT(2, writes);
++    clear_output();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT, write_output, NULL));
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++static void test_timed_and_repetition_state(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    TEST_ASSERT_TRUE(breeze_builder_cooldown_time(builder, 5.0, clock_seconds, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 10.0, clock_seconds, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_repeat(builder, 4));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    breeze_status_t status;
++    now = 10.0;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    now = 12.0;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    TEST_ASSERT_EQUAL_UINT(3, clock_calls);
++    now = 100.0; /* Inspection must not use this unobserved clock value. */
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_instance_visualize(instance, BREEZE_VISUALIZE_TEXT, write_output, NULL));
++    TEST_ASSERT_NOT_NULL(strstr(output, "CooldownTime(5 s) | cooldown retained; observed elapsed=0 s"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "TimeoutTime(10 s) | active; observed elapsed=2 s"));
++    TEST_ASSERT_NOT_NULL(strstr(output, "Repeat(4) | completed=2"));
++    TEST_ASSERT_EQUAL_UINT(3, clock_calls);
++    TEST_ASSERT_EQUAL_UINT(3, calls);
++}
++
++static void test_long_name_and_writer_boundaries(void)
++{
++    char long_name[2048];
++    memset(long_name, 'a', sizeof(long_name) - 1);
++    long_name[sizeof(long_name) - 1] = '\0';
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, long_name));
++    build();
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE,
++        breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT, write_output, NULL));
++    TEST_ASSERT_NOT_NULL(strstr(output, long_name));
++    const size_t total_writes = writes;
++    /* Test first, middle and final output rejection, including DOT trailer. */
++    const size_t failures[] = {1, total_writes / 2, total_writes};
++    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
++        clear_output();
++        fail_at = failures[i];
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_WRITE_FAILED,
++            breeze_tree_visualize(tree, BREEZE_VISUALIZE_DOT, write_output, NULL));
++        TEST_ASSERT_EQUAL_UINT(fail_at, writes);
++    }
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_structure_and_escaping);
++    RUN_TEST(test_instance_and_busy);
++    RUN_TEST(test_writer_failure_and_arguments);
++    RUN_TEST(test_timed_and_repetition_state);
++    RUN_TEST(test_long_name_and_writer_boundaries);
++    return UNITY_END();
++}

@@ -1,0 +1,1033 @@
+diff --git a/docs/DEBUG_GUARD.md b/docs/DEBUG_GUARD.md
+new file mode 100644
+index 0000000..151e8c5
+--- /dev/null
++++ b/docs/DEBUG_GUARD.md
+@@ -0,0 +1,107 @@
++# BT9.6 — Interactive guard debugger
++
++`breeze_debug_guard` is an example application, not a new library API. It
++uses the same guard model and 32-node topology as `breeze_advanced_guard`,
++with optional names enabled. Two independent instances share the definition.
++The 20 scripted simulation frames reproduce the advanced guard inputs; the
++explicit abort at time 17.0 is deliberately left to the interactive user.
++
++## Build and run
++
++```sh
++cmake -S . -B build/trace -DCMAKE_BUILD_TYPE=Debug \
++    -DBREEZE_ENABLE_TRACE=ON -DBREEZE_BUILD_EXAMPLES=ON -DBREEZE_BUILD_TESTS=ON
++cmake --build build/trace --parallel
++./build/trace/examples/breeze_debug_guard
++```
++
++The example also works with `BREEZE_ENABLE_TRACE=OFF`: current-state
++inspection and DOT export remain available, while historical results and
++trace events are unavailable. No interactive terminal library is required.
++
++| Command | Meaning |
++| --- | --- |
++| `step` | Advance both agents one scripted frame. |
++| `run N` | Advance up to N remaining frames (1–20). |
++| `select alpha` / `select beta` | Select the inspected agent, without advancing either. |
++| `tree` | Print named topology, retained state and (if supported) history. |
++| `state` | Print the standard Breeze text instance visualization. |
++| `trace` | Print recent events for the selected agent, oldest first. |
++| `abort` | Explicitly reset the selected instance, including cooldown history. |
++| `export PATH` | Write the selected instance's retained state as DOT (overwrite PATH). |
++| `help` / `quit` | Display commands / exit. |
++
++The simulation does not use wall time, sleeps, threads or actual game systems.
++Both agents advance together; `select` changes only the inspection target.
++After the last frame, restart the executable to replay. `abort` does not
++rewind time or reset application-side counters. Export accepts paths with
++spaces without quoting; it does not interpret shell syntax.
++
++Try this sequence:
++
++```text
++run 15
++tree
++export alpha.dot
++select beta
++tree
++trace
++select alpha
++run 4
++abort
++step
++tree
++quit
++```
++
++At frame 15 (13.5 s), Alpha's special attack cooldown has an estimated 0.5 s
++remaining; Alpha is running its normal attack recovery. Beta never chooses
++the special attack. At frame 19 (17 s), Alpha completes another special
++attack. Explicit abort allows it to activate again at frame 20 (17.5 s).
++
++Optionally render the exported snapshot with `dot -Tsvg alpha.dot -o alpha.svg`.
++Graphviz is not required to build, run or test the example. DOT export uses
++the BT9.5 formatter and contains retained state, **not** the debugger's
++application-managed historical statuses.
++
++## History versus current state
++
++Each agent owns a fixed 128-event ring and a 32-entry last-observation table.
++An operation counter advances for each tick or explicit abort. The trace sink
++copies events synchronously, including the operation number. When the ring
++fills, its oldest event is overwritten and a counter records the loss. The
++last-observation table remains available independently of ring eviction.
++There is no allocation or mutable-state inspection in the sink; immutable
++subtree boundaries are inspected to mark reset ranges.
++
++- `last=... (this operation)` is the last actual evaluation result for that
++  operation; `earlier` means a historical observation. `never evaluated`
++  means the attached sink has not observed a result.
++- `active` / `inactive` and `child=...` come from quiescent instance inspection.
++  A historical RUNNING result can coexist with an inactive action.
++- `reset range` indicates that a subtree interruption or instance reset
++  covered the node in this operation. It does not prove the node was active
++  or received an exit callback. `last exit=ABORTED` is a separate observation.
++- Cooldown estimates use the known scripted simulation timestamp, not a
++  fresh callback invocation. A retained record can have zero remaining time
++  while awaiting reevaluation. Timeout elapsed time is last observed time.
++- Reset preserves the debugger's historical observations. The interpreter
++  clears execution progress and cooldown history; root status is displayed
++  as not ticked since reset until the next successful tick.
++
++This design keeps all event storage, history policy and presentation in the
++application. The 32-node/128-event bounds are specific to this example,
++not Breeze limits. The example uses only public headers and APIs.
++
++## Verification
++
++```sh
++./build/trace/examples/breeze_debug_guard --self-test
++ctest --test-dir build/trace -R 'example_debug_guard' --output-on-failure
++```
++
++The self-test checks independent agents, deterministic patrol timing,
++independent historical observations, ring rollover and chronological order,
++timeout abort, cooldown persistence, explicit reset and lifecycle balance.
++The CLI regression test drives the real command parser, checks both tracing
++modes, selection, export, malformed run counts and end-of-scenario behavior.
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 000e58b..71cfb73 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -31,3 +31,19 @@ endif()
+ if(BREEZE_BUILD_TESTS)
+     add_test(NAME example_visualize COMMAND breeze_visualize)
+ endif()
++
++add_executable(breeze_debug_guard debug_guard.c)
++target_link_libraries(breeze_debug_guard PRIVATE breeze::breeze)
++breeze_configure_target(breeze_debug_guard)
++if(BREEZE_ENABLE_LTO)
++    set_property(TARGET breeze_debug_guard PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
++endif()
++if(BREEZE_BUILD_TESTS)
++    add_test(NAME example_debug_guard COMMAND breeze_debug_guard --self-test)
++    add_test(NAME example_debug_guard_cli
++        COMMAND ${CMAKE_COMMAND}
++            -DDEBUGGER=$<TARGET_FILE:breeze_debug_guard>
++            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/debug_guard_cli
++            -DTRACE_ENABLED=${BREEZE_ENABLE_TRACE}
++            -P ${CMAKE_CURRENT_SOURCE_DIR}/debug_guard_cli.cmake)
++endif()
+diff --git a/examples/advanced_guard.c b/examples/advanced_guard.c
+index f6615b8..970fdbf 100644
+--- a/examples/advanced_guard.c
++++ b/examples/advanced_guard.c
+@@ -1,176 +1,11 @@
+ // SPDX-License-Identifier: MIT
+-#include <breeze.h>
+-#include <breeze_std.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-
+-typedef enum {
+-    PATH, MOVE, PATROL_DONE, RETREAT, SPECIAL_START, SPECIAL_DONE,
+-    NORMAL, SEARCH, IDLE, ACTION_COUNT
+-} action_t;
+-
+-typedef struct {
+-    const char* name;
+-    double time;
+-    bool critical, visible, remembered, blocked, animation_done;
+-    uint32_t chance_sample, wait_sample;
+-    unsigned chance_draws, wait_draws;
+-    unsigned enters[ACTION_COUNT], ticks[ACTION_COUNT], exits[ACTION_COUNT];
+-    unsigned aborts[ACTION_COUNT];
+-    bool active[ACTION_COUNT], lifecycle_error;
+-} guard_t;
++#include "advanced_guard_model.h"
+ 
+ /* CHECK is deliberately enabled in Release builds as well. */
+ #define CHECK(expr) do { if (!(expr)) { \
+     fprintf(stderr, "Check failed at line %d: %s\n", __LINE__, #expr); \
+     goto cleanup; } } while (0)
+ 
+-static double clock_seconds(void* context, const void* parameters)
+-{
+-    (void)parameters;
+-    return ((guard_t*)context)->time;
+-}
+-
+-/* Scripted independent streams make the example reproducible without rand(). */
+-static uint32_t chance_random(void* context, const void* parameters)
+-{
+-    (void)parameters;
+-    guard_t* guard = context;
+-    ++guard->chance_draws;
+-    return guard->chance_sample;
+-}
+-
+-static uint32_t wait_random(void* context, const void* parameters)
+-{
+-    (void)parameters;
+-    guard_t* guard = context;
+-    ++guard->wait_draws;
+-    return guard->wait_sample;
+-}
+-
+-#define PREDICATE(name, member) \
+-    static bool name(void* context, const void* parameters) \
+-    { (void)parameters; return ((guard_t*)context)->member; }
+-PREDICATE(critical, critical)
+-PREDICATE(visible, visible)
+-PREDICATE(remembered, remembered)
+-PREDICATE(blocked, blocked)
+-PREDICATE(animation_done, animation_done)
+-#undef PREDICATE
+-
+-static void enter(void* context, const void* parameters, void* state)
+-{
+-    (void)state;
+-    guard_t* g = context;
+-    const action_t kind = *(const action_t*)parameters;
+-    if (g->active[kind]) g->lifecycle_error = true;
+-    g->active[kind] = true;
+-    ++g->enters[kind];
+-}
+-
+-static breeze_status_t tick(void* context, const void* parameters, void* state)
+-{
+-    (void)state;
+-    guard_t* g = context;
+-    const action_t kind = *(const action_t*)parameters;
+-    if (!g->active[kind]) g->lifecycle_error = true;
+-    ++g->ticks[kind];
+-    switch (kind) {
+-    case PATH:
+-        return g->ticks[PATH] <= 2 ? BREEZE_FAILURE : BREEZE_SUCCESS;
+-    case RETREAT:
+-    case IDLE:
+-        return BREEZE_RUNNING;
+-    case SEARCH:
+-        if (g->ticks[SEARCH] <= 2) return BREEZE_SUCCESS;
+-        g->remembered = false;
+-        return BREEZE_FAILURE;
+-    default:
+-        return BREEZE_SUCCESS;
+-    }
+-}
+-
+-static void leave(void* context, const void* parameters, void* state, breeze_exit_reason_t reason)
+-{
+-    (void)state;
+-    guard_t* g = context;
+-    const action_t kind = *(const action_t*)parameters;
+-    if (!g->active[kind]) g->lifecycle_error = true;
+-    g->active[kind] = false;
+-    ++g->exits[kind];
+-    if (reason == BREEZE_EXIT_ABORTED) ++g->aborts[kind];
+-}
+-
+-static void action(breeze_builder_t* b, action_t kind)
+-{
+-    /* The local parameter is copied; it need not outlive this function. */
+-    const breeze_action_desc_t desc = {
+-        .enter = enter, .tick = tick, .exit = leave, .parameters = &kind,
+-    };
+-    breeze_builder_action_copy(b, &desc, sizeof(kind));
+-}
+-
+-static breeze_tree_t* create_tree(void)
+-{
+-    breeze_builder_t* b = breeze_builder_create();
+-    if (!b) return NULL;
+-    /* Builder errors are sticky; check the final build. */
+-    breeze_builder_selector(b, BREEZE_COMPOSITE_REACTIVE);
+-        breeze_builder_sequence(b, BREEZE_COMPOSITE_REACTIVE);
+-            breeze_builder_condition(b, critical, NULL);
+-            breeze_builder_timeout_time(b, 1.0, clock_seconds, NULL);
+-                action(b, RETREAT);
+-            breeze_builder_end(b);
+-        breeze_builder_end(b);
+-        breeze_builder_sequence(b, BREEZE_COMPOSITE_REACTIVE);
+-            breeze_builder_condition(b, visible, NULL);
+-            breeze_builder_selector(b, BREEZE_COMPOSITE_REACTIVE);
+-                breeze_builder_cooldown_time(b, 5.0, clock_seconds, NULL);
+-                    breeze_builder_sequence(b, BREEZE_COMPOSITE_MEMORY);
+-                        breeze_builder_random_chance(b, &(breeze_std_random_chance_t){
+-                            .probability = 0.3, .random = chance_random});
+-                        action(b, SPECIAL_START);
+-                        breeze_builder_wait_until(b, &(breeze_std_predicate_t){.predicate = animation_done});
+-                        action(b, SPECIAL_DONE);
+-                    breeze_builder_end(b);
+-                breeze_builder_end(b);
+-                breeze_builder_sequence(b, BREEZE_COMPOSITE_MEMORY);
+-                    action(b, NORMAL);
+-                    breeze_builder_wait_time(b, &(breeze_std_wait_time_t){
+-                        .duration = 0.5, .clock = clock_seconds});
+-                breeze_builder_end(b);
+-            breeze_builder_end(b);
+-        breeze_builder_end(b);
+-        breeze_builder_sequence(b, BREEZE_COMPOSITE_REACTIVE);
+-            breeze_builder_condition(b, remembered, NULL);
+-            breeze_builder_timeout_time(b, 8.0, clock_seconds, NULL);
+-                breeze_builder_repeat_until_failure(b);
+-                    action(b, SEARCH);
+-                breeze_builder_end(b);
+-            breeze_builder_end(b);
+-        breeze_builder_end(b);
+-        breeze_builder_repeat_forever(b);
+-            breeze_builder_sequence(b, BREEZE_COMPOSITE_MEMORY);
+-                breeze_builder_timeout_time(b, 2.0, clock_seconds, NULL);
+-                    breeze_builder_retry_until_success(b);
+-                        action(b, PATH);
+-                    breeze_builder_end(b);
+-                breeze_builder_end(b);
+-                action(b, MOVE);
+-                breeze_builder_wait_while(b, &(breeze_std_predicate_t){.predicate = blocked});
+-                breeze_builder_random_wait_time(b, &(breeze_std_random_wait_time_t){
+-                    .minimum = 1.0, .maximum = 3.0, .clock = clock_seconds, .random = wait_random});
+-                action(b, PATROL_DONE);
+-            breeze_builder_end(b);
+-        breeze_builder_end(b);
+-        action(b, IDLE);
+-    breeze_builder_end(b);
+-    breeze_tree_t* tree = breeze_builder_build(b);
+-    if (!tree) fprintf(stderr, "Build failed: %s\n", breeze_error_string(breeze_builder_get_error(b)));
+-    breeze_builder_destroy(b);
+-    return tree;
+-}
+-
+ static bool step(breeze_instance_t* instance, guard_t* g, double time,
+                  bool critical_now, bool visible_now, bool blocked_now, bool animation_now,
+                  breeze_status_t expected)
+@@ -202,7 +37,7 @@ static bool step(breeze_instance_t* instance, guard_t* g, double time,
+ int main(void)
+ {
+     int result = EXIT_FAILURE;
+-    breeze_tree_t* tree = create_tree();
++    breeze_tree_t* tree = create_tree(false);
+     guard_t a = {.name = "alpha", .chance_sample = 0, .wait_sample = UINT32_C(0x80000000)};
+     guard_t b = {.name = "beta", .chance_sample = UINT32_MAX, .wait_sample = UINT32_C(0xc0000000)};
+     breeze_instance_t* ia = NULL;
+diff --git a/examples/advanced_guard_model.h b/examples/advanced_guard_model.h
+new file mode 100644
+index 0000000..a1246b9
+--- /dev/null
++++ b/examples/advanced_guard_model.h
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_EXAMPLE_ADVANCED_GUARD_MODEL_H
++#define BREEZE_EXAMPLE_ADVANCED_GUARD_MODEL_H
++
++#include <breeze.h>
++#include <breeze_std.h>
++#include <breeze_inspect.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++typedef enum {
++    PATH, MOVE, PATROL_DONE, RETREAT, SPECIAL_START, SPECIAL_DONE,
++    NORMAL, SEARCH, IDLE, ACTION_COUNT
++} action_t;
++
++typedef struct {
++    const char* name;
++    double time;
++    bool critical, visible, remembered, blocked, animation_done;
++    uint32_t chance_sample, wait_sample;
++    unsigned chance_draws, wait_draws;
++    unsigned enters[ACTION_COUNT], ticks[ACTION_COUNT], exits[ACTION_COUNT];
++    unsigned aborts[ACTION_COUNT];
++    bool active[ACTION_COUNT], lifecycle_error;
++} guard_t;
++
++static double clock_seconds(void* context, const void* parameters)
++{
++    (void)parameters;
++    return ((guard_t*)context)->time;
++}
++
++/* Scripted independent streams make the example reproducible without rand(). */
++static uint32_t chance_random(void* context, const void* parameters)
++{
++    (void)parameters;
++    guard_t* guard = context;
++    ++guard->chance_draws;
++    return guard->chance_sample;
++}
++
++static uint32_t wait_random(void* context, const void* parameters)
++{
++    (void)parameters;
++    guard_t* guard = context;
++    ++guard->wait_draws;
++    return guard->wait_sample;
++}
++
++#define PREDICATE(name, member) \
++    static bool name(void* context, const void* parameters) \
++    { (void)parameters; return ((guard_t*)context)->member; }
++PREDICATE(critical, critical)
++PREDICATE(visible, visible)
++PREDICATE(remembered, remembered)
++PREDICATE(blocked, blocked)
++PREDICATE(animation_done, animation_done)
++#undef PREDICATE
++
++static void enter(void* context, const void* parameters, void* state)
++{
++    (void)state;
++    guard_t* g = context;
++    const action_t kind = *(const action_t*)parameters;
++    if (g->active[kind]) g->lifecycle_error = true;
++    g->active[kind] = true;
++    ++g->enters[kind];
++}
++
++static breeze_status_t tick(void* context, const void* parameters, void* state)
++{
++    (void)state;
++    guard_t* g = context;
++    const action_t kind = *(const action_t*)parameters;
++    if (!g->active[kind]) g->lifecycle_error = true;
++    ++g->ticks[kind];
++    switch (kind) {
++    case PATH:
++        return g->ticks[PATH] <= 2 ? BREEZE_FAILURE : BREEZE_SUCCESS;
++    case RETREAT:
++    case IDLE:
++        return BREEZE_RUNNING;
++    case SEARCH:
++        if (g->ticks[SEARCH] <= 2) return BREEZE_SUCCESS;
++        g->remembered = false;
++        return BREEZE_FAILURE;
++    default:
++        return BREEZE_SUCCESS;
++    }
++}
++
++static void leave(void* context, const void* parameters, void* state, breeze_exit_reason_t reason)
++{
++    (void)state;
++    guard_t* g = context;
++    const action_t kind = *(const action_t*)parameters;
++    if (!g->active[kind]) g->lifecycle_error = true;
++    g->active[kind] = false;
++    ++g->exits[kind];
++    if (reason == BREEZE_EXIT_ABORTED) ++g->aborts[kind];
++}
++
++static void action(breeze_builder_t* b, action_t kind)
++{
++    /* The local parameter is copied; it need not outlive this function. */
++    const breeze_action_desc_t desc = {
++        .enter = enter, .tick = tick, .exit = leave, .parameters = &kind,
++    };
++    breeze_builder_action_copy(b, &desc, sizeof(kind));
++}
++
++static breeze_tree_t* create_tree(bool named)
++{
++    breeze_builder_t* b = breeze_builder_create();
++    if (!b) return NULL;
++    /* Builder errors are sticky; check the final build. */
++    breeze_builder_selector(b, BREEZE_COMPOSITE_REACTIVE);
++    if (named) breeze_builder_set_node_name(b, "GuardAI");
++        breeze_builder_sequence(b, BREEZE_COMPOSITE_REACTIVE);
++        if (named) breeze_builder_set_node_name(b, "EmergencyRetreat");
++            breeze_builder_condition(b, critical, NULL);
++            if (named) breeze_builder_set_node_name(b, "CriticalHealth");
++            breeze_builder_timeout_time(b, 1.0, clock_seconds, NULL);
++            if (named) breeze_builder_set_node_name(b, "RetreatDeadline");
++                action(b, RETREAT);
++                if (named) breeze_builder_set_node_name(b, "Retreat");
++            breeze_builder_end(b);
++        breeze_builder_end(b);
++        breeze_builder_sequence(b, BREEZE_COMPOSITE_REACTIVE);
++        if (named) breeze_builder_set_node_name(b, "Combat");
++            breeze_builder_condition(b, visible, NULL);
++            if (named) breeze_builder_set_node_name(b, "EnemyVisible");
++            breeze_builder_selector(b, BREEZE_COMPOSITE_REACTIVE);
++            if (named) breeze_builder_set_node_name(b, "AttackSelection");
++                breeze_builder_cooldown_time(b, 5.0, clock_seconds, NULL);
++                if (named) breeze_builder_set_node_name(b, "SpecialCooldown");
++                    breeze_builder_sequence(b, BREEZE_COMPOSITE_MEMORY);
++                    if (named) breeze_builder_set_node_name(b, "SpecialAttack");
++                        breeze_builder_random_chance(b, &(breeze_std_random_chance_t){
++                            .probability = 0.3, .random = chance_random});
++                        if (named) breeze_builder_set_node_name(b, "ChooseSpecial");
++                        action(b, SPECIAL_START);
++                        if (named) breeze_builder_set_node_name(b, "StartSpecialAttack");
++                        breeze_builder_wait_until(b, &(breeze_std_predicate_t){.predicate = animation_done});
++                        if (named) breeze_builder_set_node_name(b, "AnimationFinished");
++                        action(b, SPECIAL_DONE);
++                        if (named) breeze_builder_set_node_name(b, "CompleteSpecialAttack");
++                    breeze_builder_end(b);
++                breeze_builder_end(b);
++                breeze_builder_sequence(b, BREEZE_COMPOSITE_MEMORY);
++                if (named) breeze_builder_set_node_name(b, "NormalAttackSequence");
++                    action(b, NORMAL);
++                    if (named) breeze_builder_set_node_name(b, "NormalAttack");
++                    breeze_builder_wait_time(b, &(breeze_std_wait_time_t){
++                        .duration = 0.5, .clock = clock_seconds});
++                    if (named) breeze_builder_set_node_name(b, "AttackRecovery");
++                breeze_builder_end(b);
++            breeze_builder_end(b);
++        breeze_builder_end(b);
++        breeze_builder_sequence(b, BREEZE_COMPOSITE_REACTIVE);
++        if (named) breeze_builder_set_node_name(b, "Search");
++            breeze_builder_condition(b, remembered, NULL);
++            if (named) breeze_builder_set_node_name(b, "HasRememberedLocation");
++            breeze_builder_timeout_time(b, 8.0, clock_seconds, NULL);
++            if (named) breeze_builder_set_node_name(b, "SearchDeadline");
++                breeze_builder_repeat_until_failure(b);
++                if (named) breeze_builder_set_node_name(b, "SearchLocations");
++                    action(b, SEARCH);
++                    if (named) breeze_builder_set_node_name(b, "SearchNextLocation");
++                breeze_builder_end(b);
++            breeze_builder_end(b);
++        breeze_builder_end(b);
++        breeze_builder_repeat_forever(b);
++        if (named) breeze_builder_set_node_name(b, "Patrol");
++            breeze_builder_sequence(b, BREEZE_COMPOSITE_MEMORY);
++            if (named) breeze_builder_set_node_name(b, "PatrolSequence");
++                breeze_builder_timeout_time(b, 2.0, clock_seconds, NULL);
++                if (named) breeze_builder_set_node_name(b, "PathDeadline");
++                    breeze_builder_retry_until_success(b);
++                    if (named) breeze_builder_set_node_name(b, "RetryPath");
++                        action(b, PATH);
++                        if (named) breeze_builder_set_node_name(b, "FindPatrolPoint");
++                    breeze_builder_end(b);
++                breeze_builder_end(b);
++                action(b, MOVE);
++                if (named) breeze_builder_set_node_name(b, "MoveToPatrolPoint");
++                breeze_builder_wait_while(b, &(breeze_std_predicate_t){.predicate = blocked});
++                if (named) breeze_builder_set_node_name(b, "WaitForRoute");
++                breeze_builder_random_wait_time(b, &(breeze_std_random_wait_time_t){
++                    .minimum = 1.0, .maximum = 3.0, .clock = clock_seconds, .random = wait_random});
++                if (named) breeze_builder_set_node_name(b, "PatrolPause");
++                action(b, PATROL_DONE);
++                if (named) breeze_builder_set_node_name(b, "CompletePatrol");
++            breeze_builder_end(b);
++        breeze_builder_end(b);
++        action(b, IDLE);
++        if (named) breeze_builder_set_node_name(b, "Idle");
++    breeze_builder_end(b);
++    breeze_tree_t* tree = breeze_builder_build(b);
++    if (!tree) fprintf(stderr, "Build failed: %s\n", breeze_error_string(breeze_builder_get_error(b)));
++    breeze_builder_destroy(b);
++    return tree;
++}
++
++#endif
+diff --git a/examples/debug_guard.c b/examples/debug_guard.c
+new file mode 100644
+index 0000000..253c7b9
+--- /dev/null
++++ b/examples/debug_guard.c
+@@ -0,0 +1,425 @@
++// SPDX-License-Identifier: MIT
++#include "advanced_guard_model.h"
++#include <breeze_trace.h>
++#include <breeze_visualize.h>
++#include <errno.h>
++#include <string.h>
++
++#define NODE_COUNT 32u
++#define TRACE_CAPACITY 128u
++
++typedef struct {
++    bool evaluated;
++    size_t evaluated_at;
++    breeze_status_t status;
++    breeze_error_t error;
++    bool interrupted;
++    size_t interrupted_at;
++    bool exited;
++    breeze_exit_reason_t reason;
++    size_t exited_at;
++} node_history_t;
++
++typedef struct {
++    size_t operation;
++    breeze_trace_event_t event;
++} trace_record_t;
++
++typedef struct {
++    guard_t guard;
++    breeze_instance_t* instance;
++    node_history_t nodes[NODE_COUNT];
++    trace_record_t events[TRACE_CAPACITY];
++    size_t head, count, dropped, operation;
++    size_t enters, results;
++    bool trace_error, has_tick;
++    breeze_status_t root_status;
++} debug_guard_t;
++
++typedef struct {
++    double time;
++    bool critical, visible, blocked, animation_done, remember;
++} frame_t;
++
++/* The same deterministic inputs as advanced_guard; abort is user-controlled. */
++static const frame_t frames[] = {
++    {0, false, false, true, false, false},
++    {1, false, false, true, false, false},
++    {2, false, false, true, false, false},
++    {3, false, false, true, false, false},
++    {4, false, false, true, false, false},
++    {5, false, false, false, false, false},
++    {6, false, false, false, false, false},
++    {7, false, false, false, false, false},
++    {8, false, true, false, false, false},
++    {9, false, true, false, true, false},
++    {10, false, true, false, false, false},
++    {11, true, true, false, false, false},
++    {12, true, false, false, false, true},
++    {13, false, false, false, false, false},
++    {13.5, false, true, false, false, false},
++    {14, false, true, false, false, false},
++    {15, false, false, false, false, false},
++    {16, false, true, false, false, false},
++    {17, false, true, false, true, false},
++    {17.5, false, true, false, false, false},
++};
++#define FRAME_COUNT (sizeof(frames) / sizeof(frames[0]))
++
++typedef struct {
++    breeze_tree_t* tree;
++    debug_guard_t agents[2];
++    size_t next, selected;
++} debugger_t;
++
++static const char* status_name(breeze_status_t status)
++{
++    switch (status) {
++    case BREEZE_SUCCESS: return "SUCCESS";
++    case BREEZE_FAILURE: return "FAILURE";
++    case BREEZE_RUNNING: return "RUNNING";
++    default: return "INVALID";
++    }
++}
++
++static const char* reason_name(breeze_exit_reason_t reason)
++{
++    switch (reason) {
++    case BREEZE_EXIT_SUCCESS: return "SUCCESS";
++    case BREEZE_EXIT_FAILURE: return "FAILURE";
++    case BREEZE_EXIT_ABORTED: return "ABORTED";
++    default: return "INVALID";
++    }
++}
++
++static const char* event_name(breeze_trace_kind_t kind)
++{
++    switch (kind) {
++    case BREEZE_TRACE_TICK_BEGIN: return "TICK_BEGIN";
++    case BREEZE_TRACE_TICK_END: return "TICK_END";
++    case BREEZE_TRACE_NODE_ENTER: return "NODE_ENTER";
++    case BREEZE_TRACE_NODE_RESULT: return "NODE_RESULT";
++    case BREEZE_TRACE_ACTION_ENTER: return "ACTION_ENTER";
++    case BREEZE_TRACE_ACTION_EXIT: return "ACTION_EXIT";
++    case BREEZE_TRACE_SUBTREE_ABORT: return "SUBTREE_ABORT";
++    case BREEZE_TRACE_INSTANCE_RESET: return "INSTANCE_RESET";
++    default: return "UNKNOWN";
++    }
++}
++
++static void on_event(const breeze_instance_t* instance, const breeze_trace_event_t* event,
++                     void* context)
++{
++    debug_guard_t* g = context;
++    if (g->instance != instance) {
++        g->trace_error = true;
++        return;
++    }
++    g->events[g->head] = (trace_record_t){.operation = g->operation, .event = *event};
++    g->head = (g->head + 1u) % TRACE_CAPACITY;
++    if (g->count < TRACE_CAPACITY) ++g->count;
++    else ++g->dropped;
++
++    if (event->kind == BREEZE_TRACE_INSTANCE_RESET) {
++        for (size_t i = 0; i < NODE_COUNT; ++i) {
++            g->nodes[i].interrupted = true;
++            g->nodes[i].interrupted_at = g->operation;
++        }
++        return;
++    }
++    if (event->index == BREEZE_TRACE_NO_NODE) return;
++    if (event->index >= NODE_COUNT) {
++        g->trace_error = true;
++        return;
++    }
++    node_history_t* history = &g->nodes[event->index];
++    switch (event->kind) {
++    case BREEZE_TRACE_NODE_ENTER:
++        ++g->enters;
++        break;
++    case BREEZE_TRACE_NODE_RESULT:
++        ++g->results;
++        history->evaluated = true;
++        history->evaluated_at = g->operation;
++        history->status = event->status;
++        history->error = event->error;
++        break;
++    case BREEZE_TRACE_ACTION_EXIT:
++        history->exited = true;
++        history->reason = event->reason;
++        history->exited_at = g->operation;
++        break;
++    case BREEZE_TRACE_SUBTREE_ABORT: {
++        breeze_node_info_t info;
++        if (breeze_tree_inspect_node(breeze_instance_get_tree(instance), event->index, &info)
++                != BREEZE_ERROR_NONE || info.subtree_end > NODE_COUNT) {
++            g->trace_error = true;
++            return;
++        }
++        /* Affected range is not synonymous with active or aborted action. */
++        for (size_t i = event->index; i < info.subtree_end; ++i) {
++            g->nodes[i].interrupted = true;
++            g->nodes[i].interrupted_at = g->operation;
++        }
++        break;
++    }
++    default: break;
++    }
++}
++
++static bool initialize(debugger_t* d)
++{
++    d->tree = create_tree(true);
++    if (!d->tree || breeze_tree_get_node_count(d->tree) != NODE_COUNT) return false;
++    d->agents[0].guard = (guard_t){.name = "alpha", .chance_sample = 0,
++                                 .wait_sample = UINT32_C(0x80000000)};
++    d->agents[1].guard = (guard_t){.name = "beta", .chance_sample = UINT32_MAX,
++                                 .wait_sample = UINT32_C(0xc0000000)};
++    for (size_t i = 0; i < 2; ++i) {
++        debug_guard_t* g = &d->agents[i];
++        g->instance = breeze_instance_create(d->tree, &g->guard);
++        if (!g->instance) return false;
++        if (breeze_trace_supported() && breeze_instance_set_trace(g->instance, on_event, g)
++                != BREEZE_ERROR_NONE) return false;
++    }
++    return true;
++}
++
++static bool advance(debugger_t* d)
++{
++    if (d->next == FRAME_COUNT) return false;
++    const frame_t* f = &frames[d->next];
++    for (size_t i = 0; i < 2; ++i) {
++        debug_guard_t* g = &d->agents[i];
++        g->guard.time = f->time;
++        g->guard.critical = f->critical;
++        g->guard.visible = f->visible;
++        g->guard.blocked = f->blocked;
++        g->guard.animation_done = f->animation_done;
++        if (f->remember) g->guard.remembered = true;
++        ++g->operation;
++        if (breeze_tick(g->instance, &g->root_status) != BREEZE_ERROR_NONE ||
++                g->trace_error || g->guard.lifecycle_error || g->enters != g->results) return false;
++        g->has_tick = true;
++    }
++    ++d->next;
++    printf("Frame %zu/%zu at %.1f s: alpha=%s beta=%s\n", d->next, FRAME_COUNT,
++           f->time, status_name(d->agents[0].root_status), status_name(d->agents[1].root_status));
++    return true;
++}
++
++static bool reset_guard(debug_guard_t* g)
++{
++    ++g->operation;
++    g->has_tick = false;
++    return breeze_instance_abort(g->instance) == BREEZE_ERROR_NONE && !g->trace_error;
++}
++
++static bool write_file(void* context, const char* data, size_t size)
++{
++    return fwrite(data, 1, size, context) == size;
++}
++
++static bool print_node(const debugger_t* d, const debug_guard_t* g, size_t index, unsigned depth)
++{
++    breeze_node_info_t info;
++    breeze_node_state_info_t state;
++    if (breeze_tree_inspect_node(d->tree, index, &info) != BREEZE_ERROR_NONE ||
++        breeze_instance_inspect_node(g->instance, index, &state) != BREEZE_ERROR_NONE) return false;
++    const node_history_t* h = &g->nodes[index];
++    printf("%*s[%zu] %s", (int)(depth * 2u), "", index, info.name ? info.name : "<unnamed>");
++    if (breeze_trace_supported()) {
++        if (h->evaluated) printf(" | last=%s (%s)", h->error == BREEZE_ERROR_NONE ?
++            status_name(h->status) : breeze_error_string(h->error),
++            h->evaluated_at == g->operation ? "this operation" : "earlier");
++        else printf(" | never evaluated");
++        if (h->interrupted && h->interrupted_at == g->operation) printf(" | reset range");
++        if (h->exited) printf(" | last exit=%s (%s)", reason_name(h->reason),
++            h->exited_at == g->operation ? "this operation" : "earlier");
++    }
++    switch (state.kind) {
++    case BREEZE_INSPECT_STATE_ACTION:
++        printf(" | %s", state.state.action_active ? "active" : "inactive"); break;
++    case BREEZE_INSPECT_STATE_COMPOSITE:
++        if (state.state.running_child != SIZE_MAX) printf(" | child=%zu", state.state.running_child);
++        break;
++    case BREEZE_INSPECT_STATE_COOLDOWN_TIME:
++        if (state.state.cooldown_time.cooling) {
++            const double elapsed = g->guard.time - state.state.cooldown_time.started;
++            const double remaining = info.config.duration - elapsed;
++            printf(" | cooldown retained; estimated remaining=%.2f s", remaining > 0 ? remaining : 0);
++        }
++        break;
++    case BREEZE_INSPECT_STATE_TIMEOUT_TIME:
++        if (state.state.timeout_time.active) printf(" | observed elapsed=%.2f s",
++            state.state.timeout_time.previous - state.state.timeout_time.started);
++        break;
++    default: break;
++    }
++    puts("");
++    for (size_t child = index + 1u; child < info.subtree_end;) {
++        breeze_node_info_t child_info;
++        if (!print_node(d, g, child, depth + 1u) ||
++            breeze_tree_inspect_node(d->tree, child, &child_info) != BREEZE_ERROR_NONE) return false;
++        child = child_info.subtree_end;
++    }
++    return true;
++}
++
++static bool print_tree(const debugger_t* d)
++{
++    const debug_guard_t* g = &d->agents[d->selected];
++    printf("Guard %s at %.1f s | operation %zu | root=%s\n", g->guard.name, g->guard.time,
++           g->operation, g->has_tick ? status_name(g->root_status) : "not ticked since reset");
++    return print_node(d, g, 0, 0);
++}
++
++static void print_trace(const debugger_t* d)
++{
++    const debug_guard_t* g = &d->agents[d->selected];
++    if (!breeze_trace_supported()) { puts("Tracing disabled in this build."); return; }
++    printf("%s: %zu retained events, %zu overwritten\n", g->guard.name, g->count, g->dropped);
++    const size_t first = (g->head + TRACE_CAPACITY - g->count) % TRACE_CAPACITY;
++    for (size_t i = 0; i < g->count; ++i) {
++        const trace_record_t* record = &g->events[(first + i) % TRACE_CAPACITY];
++        const breeze_trace_event_t* event = &record->event;
++        printf("op=%zu %-15s", record->operation, event_name(event->kind));
++        if (event->index != BREEZE_TRACE_NO_NODE) {
++            breeze_node_info_t info;
++            if (breeze_tree_inspect_node(d->tree, event->index, &info) == BREEZE_ERROR_NONE)
++                printf(" [%zu] %s", event->index, info.name ? info.name : "<unnamed>");
++        }
++        if (event->kind == BREEZE_TRACE_NODE_RESULT || event->kind == BREEZE_TRACE_TICK_END)
++            printf(" %s", event->error == BREEZE_ERROR_NONE ? status_name(event->status) :
++                   breeze_error_string(event->error));
++        if (event->kind == BREEZE_TRACE_ACTION_EXIT) printf(" %s", reason_name(event->reason));
++        puts("");
++    }
++}
++
++static bool export_dot(const debugger_t* d, const char* path)
++{
++    FILE* file = fopen(path, "w");
++    if (!file) { perror(path); return false; }
++    const breeze_error_t error = breeze_instance_visualize(d->agents[d->selected].instance,
++        BREEZE_VISUALIZE_DOT, write_file, file);
++    const int closed = fclose(file);
++    return error == BREEZE_ERROR_NONE && closed == 0;
++}
++
++static void help(void)
++{
++    puts("step | run N | select alpha|beta | tree | state | trace | abort | export PATH | help | quit");
++    puts("Both agents advance together; select changes only the inspected/aborted/exported agent.");
++}
++
++static bool interactive(debugger_t* d)
++{
++    char line[1024];
++    help();
++    while (fputs("debug> ", stdout) >= 0 && fflush(stdout) == 0 && fgets(line, sizeof(line), stdin)) {
++        if (!strchr(line, '\n') && !feof(stdin)) {
++            int c; while ((c = getchar()) != '\n' && c != EOF) {}
++            puts("Command too long."); continue;
++        }
++        line[strcspn(line, "\r\n")] = '\0';
++        if (!strcmp(line, "quit")) return true;
++        if (!strcmp(line, "help")) help();
++        else if (!strcmp(line, "step") || !strncmp(line, "run ", 4)) {
++            unsigned long n = 1;
++            if (line[0] == 'r') {
++                char* end;
++                errno = 0;
++                const char* number = line + 4;
++                n = strtoul(number, &end, 10);
++                if (*number < '0' || *number > '9' || *end || errno || n == 0 || n > FRAME_COUNT) {
++                    puts("Use run N with 1 <= N <= 20."); continue;
++                }
++            }
++            while (n-- && d->next < FRAME_COUNT) if (!advance(d)) return false;
++            if (d->next == FRAME_COUNT) puts("End of scripted scenario. Restart to replay.");
++        } else if (!strcmp(line, "select alpha")) d->selected = 0;
++        else if (!strcmp(line, "select beta")) d->selected = 1;
++        else if (!strcmp(line, "tree")) { if (!print_tree(d)) return false; }
++        else if (!strcmp(line, "state")) {
++            if (breeze_instance_visualize(d->agents[d->selected].instance, BREEZE_VISUALIZE_TEXT,
++                    write_file, stdout) != BREEZE_ERROR_NONE) return false;
++        } else if (!strcmp(line, "trace")) print_trace(d);
++        else if (!strcmp(line, "abort")) { if (!reset_guard(&d->agents[d->selected])) return false; }
++        else if (!strncmp(line, "export ", 7) && line[7]) {
++            puts(export_dot(d, line + 7) ? "Exported." : "Export failed.");
++        } else if (*line) puts("Unknown command. Type help.");
++    }
++    return feof(stdin) && !ferror(stdin) && !ferror(stdout);
++}
++
++#define REQUIRE(expr) do { if (!(expr)) { fprintf(stderr, "Self-test line %d: %s\n", \
++    __LINE__, #expr); return false; } } while (0)
++
++static bool self_test(debugger_t* d)
++{
++    debug_guard_t* a = &d->agents[0];
++    debug_guard_t* b = &d->agents[1];
++    while (d->next < 8) REQUIRE(advance(d));
++    REQUIRE(a->guard.ticks[PATROL_DONE] == 1 && b->guard.ticks[PATROL_DONE] == 0);
++    REQUIRE(advance(d)); /* special attack begins, beta takes normal attack */
++    REQUIRE(a->guard.ticks[SPECIAL_START] == 1 && b->guard.ticks[NORMAL] == 1);
++    if (breeze_trace_supported()) {
++        REQUIRE(a->nodes[12].evaluated && a->nodes[12].status == BREEZE_RUNNING);
++        REQUIRE(!b->nodes[12].evaluated);
++        REQUIRE(a->count == TRACE_CAPACITY && a->dropped > 0);
++    }
++    while (d->next < 15) REQUIRE(advance(d));
++    REQUIRE(a->guard.chance_draws == 1 && a->guard.aborts[RETREAT] == 1);
++    breeze_node_state_info_t state;
++    REQUIRE(breeze_instance_inspect_node(a->instance, 8, &state) == BREEZE_ERROR_NONE);
++    REQUIRE(state.kind == BREEZE_INSPECT_STATE_COOLDOWN_TIME && state.state.cooldown_time.cooling);
++    if (breeze_trace_supported()) {
++        REQUIRE(a->nodes[8].evaluated_at == a->operation && a->nodes[8].status == BREEZE_FAILURE);
++        REQUIRE(a->nodes[12].evaluated_at < a->operation);
++        REQUIRE(a->nodes[4].exited && a->nodes[4].reason == BREEZE_EXIT_ABORTED);
++        REQUIRE(a->nodes[17].interrupted_at == a->operation);
++        const size_t first = (a->head + TRACE_CAPACITY - a->count) % TRACE_CAPACITY;
++        for (size_t i = 1; i < a->count; ++i) {
++            REQUIRE(a->events[(first + i - 1u) % TRACE_CAPACITY].operation <=
++                    a->events[(first + i) % TRACE_CAPACITY].operation);
++        }
++    }
++    while (d->next < 19) REQUIRE(advance(d));
++    REQUIRE(a->guard.ticks[SPECIAL_DONE] == 2);
++    REQUIRE(reset_guard(a));
++    REQUIRE(breeze_instance_inspect_node(a->instance, 8, &state) == BREEZE_ERROR_NONE);
++    REQUIRE(!state.state.cooldown_time.cooling);
++    if (breeze_trace_supported()) {
++        REQUIRE(a->events[(a->head + TRACE_CAPACITY - 1u) % TRACE_CAPACITY].event.kind ==
++                BREEZE_TRACE_INSTANCE_RESET);
++        REQUIRE(a->nodes[12].interrupted_at == a->operation);
++    }
++    REQUIRE(advance(d));
++    REQUIRE(a->guard.ticks[SPECIAL_START] == 4 && b->guard.ticks[SPECIAL_START] == 0);
++    REQUIRE(print_tree(d));
++    REQUIRE(reset_guard(a) && reset_guard(b));
++    for (size_t i = 0; i < ACTION_COUNT; ++i) {
++        REQUIRE(!a->guard.active[i] && !b->guard.active[i]);
++        REQUIRE(a->guard.enters[i] == a->guard.exits[i] && b->guard.enters[i] == b->guard.exits[i]);
++    }
++    REQUIRE(!a->guard.lifecycle_error && !b->guard.lifecycle_error);
++    puts("Debugger scenario passed");
++    return true;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--self-test"))) {
++        fprintf(stderr, "Usage: %s [--self-test]\n", argv[0]); return EXIT_FAILURE;
++    }
++    debugger_t d = {0};
++    bool ok = initialize(&d);
++    if (ok) {
++        printf("Tracing: %s\n", breeze_trace_supported() ? "enabled" : "disabled (inspection only)");
++        ok = argc == 2 ? self_test(&d) : interactive(&d);
++    }
++    for (size_t i = 0; i < 2; ++i) breeze_instance_destroy(d.agents[i].instance);
++    breeze_tree_destroy(d.tree);
++    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
++}
+diff --git a/examples/debug_guard_cli.cmake b/examples/debug_guard_cli.cmake
+new file mode 100644
+index 0000000..efc4ed7
+--- /dev/null
++++ b/examples/debug_guard_cli.cmake
+@@ -0,0 +1,57 @@
++# SPDX-License-Identifier: MIT
++# Exercise the actual command loop without a terminal or Graphviz dependency.
++if(NOT DEFINED DEBUGGER OR NOT DEFINED WORK_DIR)
++    message(FATAL_ERROR "DEBUGGER and WORK_DIR are required")
++endif()
++file(MAKE_DIRECTORY "${WORK_DIR}")
++set(dot "${WORK_DIR}/guard snapshot.dot")
++file(REMOVE "${dot}")
++file(WRITE "${WORK_DIR}/commands.txt"
++    "run 0\nrun -1\nrun 21\nrun 15\ntree\nexport ${dot}\nselect beta\ntree\ntrace\nabort\ntree\nstate\nrun 20\nstep\nquit\n")
++execute_process(
++    COMMAND "${DEBUGGER}"
++    INPUT_FILE "${WORK_DIR}/commands.txt"
++    OUTPUT_VARIABLE output
++    ERROR_VARIABLE errors
++    RESULT_VARIABLE result
++    TIMEOUT 10
++)
++if(NOT "${result}" STREQUAL "0")
++    message(FATAL_ERROR "Debugger failed: ${result}\n${errors}\n${output}")
++endif()
++foreach(expected IN ITEMS
++    "Use run N with 1 <= N <= 20."
++    "Frame 15/20 at 13.5 s"
++    "Guard alpha at 13.5 s"
++    "estimated remaining=0.50 s"
++    "Exported."
++    "Guard beta at 13.5 s"
++    "root=not ticked since reset"
++    "Frame 20/20 at 17.5 s"
++    "End of scripted scenario."
++)
++    string(FIND "${output}" "${expected}" position)
++    if(position EQUAL -1)
++        message(FATAL_ERROR "Missing '${expected}' in debugger output:\n${output}")
++    endif()
++endforeach()
++if(TRACE_ENABLED)
++    foreach(expected IN ITEMS "last=FAILURE (this operation)" "op=" "overwritten" "reset range")
++        string(FIND "${output}" "${expected}" position)
++        if(position EQUAL -1)
++            message(FATAL_ERROR "Missing trace output '${expected}'")
++        endif()
++    endforeach()
++else()
++    string(FIND "${output}" "Tracing disabled in this build." position)
++    if(position EQUAL -1)
++        message(FATAL_ERROR "Missing disabled-tracing notice")
++    endif()
++endif()
++file(READ "${dot}" graph)
++foreach(expected IN ITEMS "digraph Breeze" "SpecialCooldown" "AttackRecovery" "palegreen")
++    string(FIND "${graph}" "${expected}" position)
++    if(position EQUAL -1)
++        message(FATAL_ERROR "Missing DOT output '${expected}'")
++    endif()
++endforeach()

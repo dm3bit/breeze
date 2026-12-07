@@ -1,0 +1,779 @@
+diff --git a/docs/TIMEOUTS.md b/docs/TIMEOUTS.md
+new file mode 100644
+index 0000000..2d55376
+--- /dev/null
++++ b/docs/TIMEOUTS.md
+@@ -0,0 +1,75 @@
++# Timeout decorators
++
++Both decorators have exactly one child and use the normal builder/end API.
++They return ordinary `BREEZE_FAILURE` when a limit is reached, and reset
++progress on terminal completion, explicit abort, preemption or tick error.
++They do not change `breeze_tick` or the action callback interface.
++
++## Evaluation budget
++
++```c
++breeze_builder_timeout(builder, 3);
++breeze_builder_action(builder, &action);
++breeze_builder_end(builder);
++```
++
++The budget counts evaluations of the decorator's direct child, not frames,
++individual descendants, or ticks during which the decorator is not visited.
++A positive limit is required. With a continuously running child, the first
++two evaluations return RUNNING; the third invokes the child, then cancels
++its subtree and returns FAILURE. A terminal child result on the third
++evaluation is propagated normally instead. A child evaluated once can itself
++visit multiple descendants (e.g. Parallel or Sequence).
++
++## Simulation time
++
++```c
++static double simulation_clock(void* context, const void* parameters)
++{
++    (void)parameters;
++    return ((agent_t*)context)->simulation_time;
++}
++
++/* Inside a builder function: */
++breeze_builder_timeout_time(builder, 2.5, simulation_clock, NULL);
++breeze_builder_action(builder, &action);
++breeze_builder_end(builder);
++```
++
++The duration is finite and nonnegative; the clock callback is required. The
++clock and duration are copied by value, while the optional clock parameter
++object is borrowed for the lifetime of the builder and resulting trees.
++The `breeze_clock_fn` type is shared with standard timed actions via the
++compatible `breeze_std_clock_fn` alias.
++
++The first evaluation samples the starting time. Each subsequent evaluation
++samples exactly once **before** ticking the child. At elapsed time greater
++than or equal to the duration, the decorator cancels any outstanding child
++progress and returns FAILURE without evaluating that child. Zero duration
++never activates the child. Paused simulation time does not advance the limit;
++time between evaluations counts if the supplied clock advances. The timeout
++is cooperative: it cannot interrupt a blocking callback, and it does not
++resample after the child returns.
++
++Clock samples must be finite, nonnegative and nondecreasing within an
++activation. Invalid or backwards samples cause ordinary FAILURE and cancel
++outstanding child progress. A new activation can start at a different valid
++time. Clock callbacks are not invoked during construction, abort or destruction.
++
++## Lifecycle and state
++
++A timeout cancels the entire child subtree through the existing cancellation
++module. Active actions receive ABORTED exactly once in preorder; cached
++Parallel results, composite cursors and repetition progress are reset even
++if no actions remain active. Normal terminal results are propagated without
++an additional cancellation. Errors from child evaluation propagate through
++normal root-level error recovery (output status is unchanged on error).
++
++Each timeout stores its own state in the instance's existing aligned state
++region. On typical x86-64 systems the tick state is 8 bytes and the timed state
++is 24 bytes, before any layout padding. Existing node and instance headers
++are not expanded by the new union members on the tested ABI. No extra heap
++allocation is required during ticking or cancellation.
++
++The timeout is not a cooldown: a subsequent visit after failure starts a
++fresh activation. It does not preserve a history of past activations.
+diff --git a/include/breeze.h b/include/breeze.h
+index 4dfe4b4..157ec88 100644
+--- a/include/breeze.h
++++ b/include/breeze.h
+@@ -53,6 +53,8 @@ typedef enum {
+     BREEZE_ERROR_BUSY,
+ } breeze_error_t;
+ 
++/* Application-controlled simulation clock, in seconds. */
++typedef double (*breeze_clock_fn)(void* context, const void* parameters);
+ typedef bool (*breeze_condition_fn)(void* context, const void* parameters);
+ typedef void (*breeze_action_enter_fn)(void* context, const void* parameters, void* state);
+ typedef breeze_status_t (*breeze_action_tick_fn)(void* context, const void* parameters, void* state);
+@@ -112,6 +114,19 @@ bool breeze_builder_failer(breeze_builder_t* builder);
+  * progress on terminal result or abort. */
+ bool breeze_builder_repeat(breeze_builder_t* builder, size_t count);
+ bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts);
++/* Positive evaluation budget. The final allowed child evaluation may finish
++ * normally; if still RUNNING, cancel the child and return FAILURE immediately. */
++bool breeze_builder_timeout(breeze_builder_t* builder, size_t ticks);
++/* Finite nonnegative duration, sampled before each child evaluation. At or
++ * beyond the deadline, or on invalid/backwards time, cancel and fail without
++ * evaluating the child. Zero duration never activates the child. Clock
++ * parameters are borrowed; the configuration values are stored by value. */
++bool breeze_builder_timeout_time(
++    breeze_builder_t* builder,
++    double duration,
++    breeze_clock_fn clock,
++    const void* parameters
++);
+ bool breeze_builder_end(breeze_builder_t* builder);
+ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
+ 
+diff --git a/include/breeze_std.h b/include/breeze_std.h
+index 79ddc37..666fade 100644
+--- a/include/breeze_std.h
++++ b/include/breeze_std.h
+@@ -11,7 +11,7 @@ extern "C" {
+ 
+ /* Providers receive the instance context and borrowed provider parameters.
+  * Time is finite, nonnegative, nondecreasing simulation seconds. */
+-typedef double (*breeze_std_clock_fn)(void* context, const void* parameters);
++typedef breeze_clock_fn breeze_std_clock_fn;
+ typedef uint32_t (*breeze_std_random_fn)(void* context, const void* parameters);
+ 
+ typedef struct {
+diff --git a/src/builder.c b/src/builder.c
+index 9c54bb2..e717740 100644
+--- a/src/builder.c
++++ b/src/builder.c
+@@ -2,6 +2,7 @@
+ #include "tree.h"
+ #include "builder.h"
+ 
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -402,6 +403,33 @@ bool breeze_builder_retry(breeze_builder_t* builder, size_t attempts)
+     return repetition(builder, BREEZE_NODE_RETRY, attempts);
+ }
+ 
++bool breeze_builder_timeout(breeze_builder_t* builder, size_t ticks)
++{
++    if (ticks == 0) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    return append(builder, (breeze_node_t) {
++        .type = BREEZE_NODE_TIMEOUT,
++        .data.timeout_ticks = ticks,
++    }, true);
++}
++
++bool breeze_builder_timeout_time(
++    breeze_builder_t* builder,
++    double duration,
++    breeze_clock_fn clock,
++    const void* parameters
++)
++{
++    if (!clock || !isfinite(duration) || duration < 0.0) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    return append(builder, (breeze_node_t) {
++        .type = BREEZE_NODE_TIMEOUT_TIME,
++        .data.timeout_time = {duration, clock, parameters},
++    }, true);
++}
++
+ bool breeze_builder_end(breeze_builder_t* builder)
+ {
+     if (!ready(builder)) {
+diff --git a/src/cancel.c b/src/cancel.c
+index 65696c6..041a8f6 100644
+--- a/src/cancel.c
++++ b/src/cancel.c
+@@ -33,6 +33,14 @@ static inline void abort_node(breeze_instance_t* instance, const breeze_node_t*
+             ((breeze_repetition_state_t*)state)->completed = 0;
+             break;
+ 
++        case BREEZE_NODE_TIMEOUT:
++            *(breeze_timeout_state_t*)state = (breeze_timeout_state_t) {0};
++            break;
++
++        case BREEZE_NODE_TIMEOUT_TIME:
++            *(breeze_timeout_time_state_t*)state = (breeze_timeout_time_state_t) {0};
++            break;
++
+         case BREEZE_NODE_SUCCEEDER:
+         case BREEZE_NODE_FAILER:
+         case BREEZE_NODE_CONDITION:
+diff --git a/src/instance.c b/src/instance.c
+index f5c4049..410da68 100644
+--- a/src/instance.c
++++ b/src/instance.c
+@@ -35,6 +35,14 @@ static inline void initialize_node(breeze_instance_t* instance, const breeze_nod
+             *(breeze_repetition_state_t*)state = (breeze_repetition_state_t) {0};
+             break;
+ 
++        case BREEZE_NODE_TIMEOUT:
++            *(breeze_timeout_state_t*)state = (breeze_timeout_state_t) {0};
++            break;
++
++        case BREEZE_NODE_TIMEOUT_TIME:
++            *(breeze_timeout_time_state_t*)state = (breeze_timeout_time_state_t) {0};
++            break;
++
+         case BREEZE_NODE_SUCCEEDER:
+         case BREEZE_NODE_FAILER:
+         case BREEZE_NODE_CONDITION:
+diff --git a/src/runtime.c b/src/runtime.c
+index c7be82b..67e8542 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -2,6 +2,8 @@
+ #include "runtime.h"
+ #include "action.h"
+ 
++#include <math.h>
++
+ /*
+  * Keeping complex execution paths out of the dispatcher improves GCC
+  * leaf and composite execution (BT7.1b–BT7.1e). Clang retains default
+@@ -235,6 +237,73 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_repetition(
+     return BREEZE_ERROR_NONE;
+ }
+ 
++static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout(
++    breeze_instance_t* instance,
++    breeze_node_index_t index,
++    breeze_status_t* status
++)
++{
++    const breeze_node_t* node = &instance->tree->nodes[index];
++    breeze_timeout_state_t* state = breeze_instance_state(instance, node->state_offset);
++    breeze_status_t result;
++    const breeze_error_t error = tick_node(instance, index + 1u, &result);
++    if (error != BREEZE_ERROR_NONE) {
++        return error;
++    }
++
++    if (result != BREEZE_RUNNING) {
++        state->evaluated = 0;
++    } else if (++state->evaluated == node->data.timeout_ticks) {
++        state->evaluated = 0;
++        breeze_runtime_abort_subtree(instance, index + 1u);
++        result = BREEZE_FAILURE;
++    }
++    *status = result;
++    return BREEZE_ERROR_NONE;
++}
++
++static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_timeout_time(
++    breeze_instance_t* instance,
++    breeze_node_index_t index,
++    breeze_status_t* status
++)
++{
++    const breeze_node_t* node = &instance->tree->nodes[index];
++    breeze_timeout_time_state_t* state = breeze_instance_state(instance, node->state_offset);
++    const double now = node->data.timeout_time.clock(
++        instance->context, node->data.timeout_time.parameters
++    );
++    if (!isfinite(now) || now < 0.0 || (state->active && now < state->previous)) {
++        const bool active = state->active;
++        *state = (breeze_timeout_time_state_t) {0};
++        if (active) {
++            breeze_runtime_abort_subtree(instance, index + 1u);
++        }
++        *status = BREEZE_FAILURE;
++        return BREEZE_ERROR_NONE;
++    }
++    if (!state->active) {
++        state->started = now;
++        state->previous = now;
++    }
++    if (now - state->started >= node->data.timeout_time.duration) {
++        const bool active = state->active;
++        *state = (breeze_timeout_time_state_t) {0};
++        if (active) {
++            breeze_runtime_abort_subtree(instance, index + 1u);
++        }
++        *status = BREEZE_FAILURE;
++        return BREEZE_ERROR_NONE;
++    }
++    state->active = true;
++    state->previous = now;
++    const breeze_error_t error = tick_node(instance, index + 1u, status);
++    if (error == BREEZE_ERROR_NONE && *status != BREEZE_RUNNING) {
++        *state = (breeze_timeout_time_state_t) {0};
++    }
++    return error;
++}
++
+ static breeze_error_t tick_node(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+@@ -289,6 +358,12 @@ static breeze_error_t tick_node(
+             return BREEZE_ERROR_NONE;
+         }
+ 
++        case BREEZE_NODE_TIMEOUT:
++            return tick_timeout(instance, index, status);
++
++        case BREEZE_NODE_TIMEOUT_TIME:
++            return tick_timeout_time(instance, index, status);
++
+         case BREEZE_NODE_REPEAT:
+         case BREEZE_NODE_RETRY:
+             return tick_repetition(instance, index, status);
+diff --git a/src/state.h b/src/state.h
+index 11f5c88..6a78d58 100644
+--- a/src/state.h
++++ b/src/state.h
+@@ -16,6 +16,16 @@ typedef struct {
+     size_t completed;
+ } breeze_repetition_state_t;
+ 
++typedef struct {
++    size_t evaluated;
++} breeze_timeout_state_t;
++
++typedef struct {
++    double started;
++    double previous;
++    bool active;
++} breeze_timeout_time_state_t;
++
+ /* One entry per direct child, in declaration order. */
+ typedef enum {
+     BREEZE_PARALLEL_CHILD_PENDING = 0,
+diff --git a/src/tree.c b/src/tree.c
+index 0c78922..566f78e 100644
+--- a/src/tree.c
++++ b/src/tree.c
+@@ -2,6 +2,7 @@
+ #include "tree.h"
+ #include "state.h"
+ 
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -98,6 +99,20 @@ static breeze_error_t validate_node(
+             }
+             return BREEZE_ERROR_NONE;
+ 
++        case BREEZE_NODE_TIMEOUT:
++            if (node->data.timeout_ticks == 0) {
++                return BREEZE_ERROR_INVALID_ARGUMENT;
++            }
++            return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
++
++        case BREEZE_NODE_TIMEOUT_TIME:
++            if (!node->data.timeout_time.clock ||
++                !isfinite(node->data.timeout_time.duration) ||
++                node->data.timeout_time.duration < 0.0) {
++                return BREEZE_ERROR_INVALID_ARGUMENT;
++            }
++            return has_children ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_STRUCTURE;
++
+         case BREEZE_NODE_SUCCEEDER:
+         case BREEZE_NODE_FAILER:
+         case BREEZE_NODE_INVERTER:
+@@ -271,6 +286,22 @@ static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
+                 }
+                 break;
+ 
++            case BREEZE_NODE_TIMEOUT:
++                if (!reserve_state(&cursor, &alignment,
++                        sizeof(breeze_timeout_state_t),
++                        _Alignof(breeze_timeout_state_t), &node->state_offset)) {
++                    return BREEZE_ERROR_OVERFLOW;
++                }
++                break;
++
++            case BREEZE_NODE_TIMEOUT_TIME:
++                if (!reserve_state(&cursor, &alignment,
++                        sizeof(breeze_timeout_time_state_t),
++                        _Alignof(breeze_timeout_time_state_t), &node->state_offset)) {
++                    return BREEZE_ERROR_OVERFLOW;
++                }
++                break;
++
+             case BREEZE_NODE_SUCCEEDER:
+             case BREEZE_NODE_FAILER:
+             case BREEZE_NODE_CONDITION:
+diff --git a/src/tree.h b/src/tree.h
+index 865b4e1..508430e 100644
+--- a/src/tree.h
++++ b/src/tree.h
+@@ -22,13 +22,16 @@ typedef enum {
+     BREEZE_NODE_FAILER,
+     BREEZE_NODE_REPEAT,
+     BREEZE_NODE_RETRY,
++    BREEZE_NODE_TIMEOUT,
++    BREEZE_NODE_TIMEOUT_TIME,
+ } breeze_node_type_t;
+ 
+ static inline bool breeze_node_is_decorator(breeze_node_type_t type)
+ {
+     return type == BREEZE_NODE_INVERTER || type == BREEZE_NODE_SUCCEEDER ||
+            type == BREEZE_NODE_FAILER || type == BREEZE_NODE_REPEAT ||
+-           type == BREEZE_NODE_RETRY;
++           type == BREEZE_NODE_RETRY || type == BREEZE_NODE_TIMEOUT ||
++           type == BREEZE_NODE_TIMEOUT_TIME;
+ }
+ 
+ typedef struct {
+@@ -60,6 +63,12 @@ typedef struct {
+         breeze_composite_definition_t composite;
+         breeze_parallel_definition_t parallel;
+         size_t repetition_limit;
++        size_t timeout_ticks;
++        struct {
++            double duration;
++            breeze_clock_fn clock;
++            const void* parameters;
++        } timeout_time;
+     } data;
+ } breeze_node_t;
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3cd3208..9684e31 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -43,3 +43,5 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang
+     breeze_add_test(test_owned_oom test_owned_oom.c)
+     target_link_options(test_owned_oom PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
+ endif()
++
++breeze_add_test(test_timeout test_timeout.c)
+diff --git a/tests/test_instance.c b/tests/test_instance.c
+index 455ec23..8e53678 100644
+--- a/tests/test_instance.c
++++ b/tests/test_instance.c
+@@ -133,6 +133,8 @@ static void test_initial_state(void)
+                 break;
+             case BREEZE_NODE_REPEAT:
+             case BREEZE_NODE_RETRY:
++            case BREEZE_NODE_TIMEOUT:
++            case BREEZE_NODE_TIMEOUT_TIME:
+             case BREEZE_NODE_SUCCEEDER:
+             case BREEZE_NODE_FAILER:
+                 TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
+@@ -181,6 +183,8 @@ static void test_alignment_and_inline_storage(void)
+                 break;
+             case BREEZE_NODE_REPEAT:
+             case BREEZE_NODE_RETRY:
++            case BREEZE_NODE_TIMEOUT:
++            case BREEZE_NODE_TIMEOUT_TIME:
+             case BREEZE_NODE_SUCCEEDER:
+             case BREEZE_NODE_FAILER:
+                 TEST_ASSERT_TRUE(false); /* Not present in this fixture. */
+diff --git a/tests/test_timeout.c b/tests/test_timeout.c
+new file mode 100644
+index 0000000..870c8c1
+--- /dev/null
++++ b/tests/test_timeout.c
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: MIT
++#include "instance.h"
++#include "unity.h"
++#include <math.h>
++
++typedef struct {
++    breeze_status_t result;
++    unsigned enters, ticks, successes, failures, aborts;
++    bool gate;
++    double now;
++    unsigned samples;
++} fixture_t;
++
++static fixture_t f;
++static breeze_builder_t* builder;
++static breeze_tree_t* tree;
++static breeze_instance_t* instance;
++
++static void enter(void* context, const void* parameters, void* state)
++{
++    (void)parameters;
++    (void)state;
++    ++((fixture_t*)context)->enters;
++}
++
++static breeze_status_t tick(void* context, const void* parameters, void* state)
++{
++    (void)parameters;
++    (void)state;
++    fixture_t* item = context;
++    ++item->ticks;
++    return item->result;
++}
++
++static void exit_action(void* context, const void* parameters, void* state,
++                        breeze_exit_reason_t reason)
++{
++    (void)parameters;
++    (void)state;
++    fixture_t* item = context;
++    if (reason == BREEZE_EXIT_SUCCESS) {
++        ++item->successes;
++    } else if (reason == BREEZE_EXIT_FAILURE) {
++        ++item->failures;
++    } else {
++        ++item->aborts;
++    }
++}
++
++static bool gate(void* context, const void* parameters)
++{
++    (void)parameters;
++    return ((fixture_t*)context)->gate;
++}
++
++void setUp(void)
++{
++    f = (fixture_t){.result = BREEZE_SUCCESS, .gate = true};
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    tree = NULL;
++    instance = NULL;
++}
++
++void tearDown(void)
++{
++    breeze_instance_destroy(instance);
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
++static void action(void)
++{
++    const breeze_action_desc_t desc = {.enter = enter, .tick = tick, .exit = exit_action};
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
++}
++
++static void end(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++}
++
++static void build(void)
++{
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    instance = breeze_instance_create(tree, &f);
++    TEST_ASSERT_NOT_NULL(instance);
++}
++
++static void expect(breeze_status_t expected)
++{
++    breeze_status_t status = BREEZE_RUNNING;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(expected, status);
++}
++
++static double clock_now(void* context, const void* parameters)
++{
++    fixture_t* item = context;
++    ++item->samples;
++    return item->now + (parameters ? *(const double*)parameters : 0.0);
++}
++
++static void test_tick_budget(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 3)); action(); end(); build();
++    f.result = BREEZE_RUNNING;
++    expect(BREEZE_RUNNING); expect(BREEZE_RUNNING); expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(3, f.ticks);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++    expect(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT32(2, f.enters);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_EQUAL_UINT32(2, f.aborts);
++    expect(BREEZE_RUNNING); expect(BREEZE_RUNNING);
++    f.result = BREEZE_SUCCESS; expect(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT32(1, f.successes);
++    TEST_ASSERT_EQUAL_UINT32(2, f.aborts);
++}
++
++static void test_one_tick_and_failure(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 1)); action(); end(); build();
++    f.result = BREEZE_FAILURE; expect(BREEZE_FAILURE);
++    f.result = BREEZE_SUCCESS; expect(BREEZE_SUCCESS);
++    f.result = BREEZE_RUNNING; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(3, f.ticks);
++    TEST_ASSERT_EQUAL_UINT32(1, f.failures);
++    TEST_ASSERT_EQUAL_UINT32(1, f.successes);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++}
++
++static void test_time_boundary(void)
++{
++    static const double offset = 1.0;
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 2.0, clock_now, &offset));
++    action(); end(); build();
++    f.result = BREEZE_RUNNING; f.now = 10.0; expect(BREEZE_RUNNING);
++    expect(BREEZE_RUNNING);
++    f.now = 11.5; expect(BREEZE_RUNNING);
++    f.now = 12.0; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(4, f.samples);
++    TEST_ASSERT_EQUAL_UINT32(3, f.ticks);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++    f.now = 20.0; expect(BREEZE_RUNNING);
++    f.now = 21.0; f.result = BREEZE_SUCCESS; expect(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT32(1, f.successes);
++}
++
++static void test_zero_duration(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 0.0, clock_now, NULL));
++    action(); end(); build(); expect(BREEZE_FAILURE); expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(0, f.enters);
++    TEST_ASSERT_EQUAL_UINT32(0, f.ticks);
++    TEST_ASSERT_EQUAL_UINT32(0, f.aborts);
++    TEST_ASSERT_EQUAL_UINT32(2, f.samples);
++}
++
++static void test_invalid_clock(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 10.0, clock_now, NULL));
++    action(); end(); build(); f.result = BREEZE_RUNNING;
++    f.now = NAN; expect(BREEZE_FAILURE);
++    f.now = INFINITY; expect(BREEZE_FAILURE);
++    f.now = -1.0; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(0, f.ticks);
++    f.now = 5.0; expect(BREEZE_RUNNING);
++    f.now = 7.0; expect(BREEZE_RUNNING);
++    f.now = 6.0; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++    f.now = 1.0; expect(BREEZE_RUNNING);
++    f.now = NAN; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(2, f.aborts);
++}
++
++static void test_reactive_preemption(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_selector(builder, BREEZE_COMPOSITE_REACTIVE));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, gate, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 2.0, clock_now, NULL));
++    action(); end(); end(); build();
++    f.gate = false; f.result = BREEZE_RUNNING; expect(BREEZE_RUNNING);
++    f.now = 1.0; f.gate = true; expect(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++    TEST_ASSERT_EQUAL_UINT32(1, f.samples);
++    f.now = 100.0; f.gate = false; expect(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT32(2, f.enters);
++    f.now = 102.0; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(2, f.aborts);
++}
++
++static void test_nested_progress_reset(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 2));
++    TEST_ASSERT_TRUE(breeze_builder_repeat(builder, 3)); action(); end(); end(); build();
++    f.result = BREEZE_SUCCESS;
++    expect(BREEZE_RUNNING); expect(BREEZE_FAILURE);
++    expect(BREEZE_RUNNING); expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(4, f.successes);
++    TEST_ASSERT_EQUAL_UINT32(0, f.aborts);
++}
++
++static void test_invalid_status_recovery(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 10.0, clock_now, NULL));
++    action(); end(); build(); f.result = (breeze_status_t)99;
++    breeze_status_t status = BREEZE_SUCCESS;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STATUS, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_SUCCESS, status);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++    f.result = BREEZE_RUNNING; f.now = 100.0; expect(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT32(2, f.enters);
++}
++
++static void test_independent_time(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 2.0, clock_now, NULL));
++    action(); end(); build();
++    fixture_t other = {.result = BREEZE_RUNNING, .now = 20.0};
++    breeze_instance_t* second = breeze_instance_create(tree, &other);
++    TEST_ASSERT_NOT_NULL(second);
++    f.result = BREEZE_RUNNING; expect(BREEZE_RUNNING);
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(second, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    f.now = 2.0; expect(BREEZE_FAILURE);
++    other.now = 21.0;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(second, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    breeze_instance_destroy(second);
++    TEST_ASSERT_EQUAL_UINT32(1, other.aborts);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++}
++
++static void test_invalid_builder(void)
++{
++    TEST_ASSERT_FALSE(breeze_builder_timeout(builder, 0));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_timeout_time(builder, NAN, clock_now, NULL));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_timeout_time(builder, INFINITY, clock_now, NULL));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_timeout_time(builder, -1.0, clock_now, NULL));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_timeout_time(builder, 1.0, NULL, NULL));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 1));
++    TEST_ASSERT_FALSE(breeze_builder_end(builder));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 1.0, clock_now, NULL));
++    action();
++    const breeze_action_desc_t desc = {.tick = tick};
++    TEST_ASSERT_FALSE(breeze_builder_action(builder, &desc));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE, breeze_builder_get_error(builder));
++}
++
++static void test_time_abort_resets(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 2.0, clock_now, NULL));
++    action(); end(); build(); f.result = BREEZE_RUNNING;
++    expect(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    TEST_ASSERT_EQUAL_UINT32(1, f.samples);
++    f.now = 100.0; expect(BREEZE_RUNNING);
++    f.now = 101.0; expect(BREEZE_RUNNING);
++    f.now = 102.0; expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(2, f.aborts);
++}
++
++static void test_parallel_child_cleanup(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 2));
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    action(); action(); end(); end(); build(); f.result = BREEZE_RUNNING;
++    expect(BREEZE_RUNNING); expect(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT32(4, f.ticks);
++    TEST_ASSERT_EQUAL_UINT32(2, f.aborts);
++    expect(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT32(4, f.enters);
++    f.result = BREEZE_SUCCESS; expect(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT32(2, f.successes);
++}
++
++static void test_selector_fallback(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_selector(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 1.0, clock_now, NULL));
++    action(); end();
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, gate, NULL));
++    end(); build(); f.result = BREEZE_RUNNING;
++    expect(BREEZE_RUNNING); f.now = 1.0; expect(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT32(1, f.ticks);
++    TEST_ASSERT_EQUAL_UINT32(1, f.aborts);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_tick_budget);
++    RUN_TEST(test_one_tick_and_failure);
++    RUN_TEST(test_time_boundary);
++    RUN_TEST(test_zero_duration);
++    RUN_TEST(test_invalid_clock);
++    RUN_TEST(test_reactive_preemption);
++    RUN_TEST(test_nested_progress_reset);
++    RUN_TEST(test_invalid_status_recovery);
++    RUN_TEST(test_independent_time);
++    RUN_TEST(test_invalid_builder);
++    RUN_TEST(test_time_abort_resets);
++    RUN_TEST(test_parallel_child_cleanup);
++    RUN_TEST(test_selector_fallback);
++    return UNITY_END();
++}

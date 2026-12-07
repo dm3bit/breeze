@@ -231,128 +231,161 @@ static bool reserve_state(
     return true;
 }
 
+/* During packing, each region is reserved exactly once, in its alignment class. */
+static bool reserve_state_class(
+    size_t pass, size_t* cursor, size_t* max_alignment,
+    size_t size, size_t alignment, size_t* offset
+)
+{
+    return (pass && pass != alignment) ||
+        reserve_state(cursor, max_alignment, size, alignment, offset);
+}
+
 /* Called only after structural and descriptor validation. */
-static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
+static breeze_error_t calculate_state_layout_order(breeze_tree_t* tree, bool packed)
 {
     size_t cursor = 0;
     size_t alignment = 1;
     size_t stateful_count = 0;
 
     for (size_t i = 0; i < tree->node_count; ++i) {
-        breeze_node_t* node = &tree->nodes[i];
-        node->state_offset = BREEZE_INVALID_STATE_OFFSET;
-
-        switch (node->type) {
-            case BREEZE_NODE_ACTION: {
-                breeze_action_definition_t* action = &node->data.action;
-                action->user_state_offset = BREEZE_INVALID_STATE_OFFSET;
-
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_action_state_t),
-                        _Alignof(breeze_action_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-
-                if (action->desc.state_size != 0 &&
-                    !reserve_state(&cursor, &alignment,
-                        action->desc.state_size, action->desc.state_alignment,
-                        &action->user_state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-            }
-
-            case BREEZE_NODE_SEQUENCE:
-            case BREEZE_NODE_SELECTOR:
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_composite_state_t),
-                        _Alignof(breeze_composite_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-
-            case BREEZE_NODE_PARALLEL: {
-                uint32_t count = 0;
-                for (size_t child = i + 1; child < node->subtree_end;
-                     child = tree->nodes[child].subtree_end) {
-                    ++count;
-                }
-                node->data.parallel.child_count = count;
-
-                const size_t entry_size = sizeof(breeze_parallel_child_state_t);
-                if ((size_t)count > SIZE_MAX / entry_size) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                if (!reserve_state(&cursor, &alignment,
-                        (size_t)count * entry_size,
-                        _Alignof(breeze_parallel_child_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-            }
-
-            case BREEZE_NODE_REPEAT:
-            case BREEZE_NODE_RETRY:
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_repetition_state_t),
-                        _Alignof(breeze_repetition_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-
-            case BREEZE_NODE_TIMEOUT:
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_timeout_state_t),
-                        _Alignof(breeze_timeout_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-
-            case BREEZE_NODE_TIMEOUT_TIME:
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_timeout_time_state_t),
-                        _Alignof(breeze_timeout_time_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-
-            case BREEZE_NODE_COOLDOWN:
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_cooldown_state_t),
-                        _Alignof(breeze_cooldown_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-
-            case BREEZE_NODE_COOLDOWN_TIME:
-                if (!reserve_state(&cursor, &alignment,
-                        sizeof(breeze_cooldown_time_state_t),
-                        _Alignof(breeze_cooldown_time_state_t), &node->state_offset)) {
-                    return BREEZE_ERROR_OVERFLOW;
-                }
-                break;
-
-            case BREEZE_NODE_REPEAT_FOREVER:
-            case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
-            case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
-            case BREEZE_NODE_SUCCEEDER:
-            case BREEZE_NODE_FAILER:
-            case BREEZE_NODE_CONDITION:
-            case BREEZE_NODE_INVERTER:
-                break;
-
-            default:
-                return BREEZE_ERROR_INVALID_ARGUMENT;
+        tree->nodes[i].state_offset = BREEZE_INVALID_STATE_OFFSET;
+        if (tree->nodes[i].type == BREEZE_NODE_ACTION) {
+            tree->nodes[i].data.action.user_state_offset = BREEZE_INVALID_STATE_OFFSET;
         }
-        if (node->state_offset != BREEZE_INVALID_STATE_OFFSET) {
-            ++stateful_count;
+    }
+
+    /* Stable within each alignment class. Zero selects the original preorder layout. */
+    for (size_t pass = packed ? _Alignof(max_align_t) : 0;; pass /= 2) {
+        for (size_t i = 0; i < tree->node_count; ++i) {
+            breeze_node_t* node = &tree->nodes[i];
+
+            switch (node->type) {
+                case BREEZE_NODE_ACTION: {
+                    breeze_action_definition_t* action = &node->data.action;
+
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_action_state_t),
+                            _Alignof(breeze_action_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+
+                    if (action->desc.state_size != 0 &&
+                        !reserve_state_class(pass, &cursor, &alignment,
+                            action->desc.state_size, action->desc.state_alignment,
+                            &action->user_state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+                }
+
+                case BREEZE_NODE_SEQUENCE:
+                case BREEZE_NODE_SELECTOR:
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_composite_state_t),
+                            _Alignof(breeze_composite_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+
+                case BREEZE_NODE_PARALLEL: {
+                    uint32_t count = 0;
+                    for (size_t child = i + 1; child < node->subtree_end;
+                         child = tree->nodes[child].subtree_end) {
+                        ++count;
+                    }
+                    node->data.parallel.child_count = count;
+
+                    const size_t entry_size = sizeof(breeze_parallel_child_state_t);
+                    if ((size_t)count > SIZE_MAX / entry_size) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            (size_t)count * entry_size,
+                            _Alignof(breeze_parallel_child_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+                }
+
+                case BREEZE_NODE_REPEAT:
+                case BREEZE_NODE_RETRY:
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_repetition_state_t),
+                            _Alignof(breeze_repetition_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+
+                case BREEZE_NODE_TIMEOUT:
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_timeout_state_t),
+                            _Alignof(breeze_timeout_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+
+                case BREEZE_NODE_TIMEOUT_TIME:
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_timeout_time_state_t),
+                            _Alignof(breeze_timeout_time_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+
+                case BREEZE_NODE_COOLDOWN:
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_cooldown_state_t),
+                            _Alignof(breeze_cooldown_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+
+                case BREEZE_NODE_COOLDOWN_TIME:
+                    if (!reserve_state_class(pass, &cursor, &alignment,
+                            sizeof(breeze_cooldown_time_state_t),
+                            _Alignof(breeze_cooldown_time_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+
+                case BREEZE_NODE_REPEAT_FOREVER:
+                case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
+                case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
+                case BREEZE_NODE_SUCCEEDER:
+                case BREEZE_NODE_FAILER:
+                case BREEZE_NODE_CONDITION:
+                case BREEZE_NODE_INVERTER:
+                    break;
+
+                default:
+                    return BREEZE_ERROR_INVALID_ARGUMENT;
+            }
         }
+        if (pass <= 1) break;
+    }
+    for (size_t i = 0; i < tree->node_count; ++i) {
+        if (tree->nodes[i].state_offset != BREEZE_INVALID_STATE_OFFSET) ++stateful_count;
     }
 
     tree->stateful_node_count = stateful_count;
     tree->instance_memory_size = cursor;
     tree->instance_memory_alignment = alignment;
     return BREEZE_ERROR_NONE;
+}
+
+static breeze_error_t calculate_state_layout(breeze_tree_t* tree)
+{
+    /* Preserve the original layout when packing would increase size (custom
+     * state sizes need not be multiples of their alignment). */
+    const breeze_error_t original = calculate_state_layout_order(tree, false);
+    const size_t original_size = original == BREEZE_ERROR_NONE ? tree->instance_memory_size : 0;
+    const breeze_error_t packed = calculate_state_layout_order(tree, true);
+    if (packed == BREEZE_ERROR_NONE &&
+        (original != BREEZE_ERROR_NONE || tree->instance_memory_size < original_size)) {
+        return BREEZE_ERROR_NONE;
+    }
+    return calculate_state_layout_order(tree, false);
 }
 
 /* Build the sparse index only after all state offsets have been assigned. */
@@ -426,6 +459,13 @@ breeze_error_t breeze_tree_create_with_allocator(
     }
     memcpy(tree->nodes, nodes, nodes_size);
     tree->node_count = node_count;
+    for (size_t i = 0; i < node_count; ++i) {
+        breeze_node_t* node = &tree->nodes[i];
+        if (node->type == BREEZE_NODE_SEQUENCE || node->type == BREEZE_NODE_SELECTOR) {
+            node->data.composite.continue_status = node->type == BREEZE_NODE_SEQUENCE
+                ? BREEZE_SUCCESS : BREEZE_FAILURE;
+        }
+    }
     tree->stateful_nodes = NULL;
     tree->stateful_node_count = 0;
     tree->owned_parameters = NULL;

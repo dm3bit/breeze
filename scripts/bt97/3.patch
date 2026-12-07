@@ -1,0 +1,658 @@
+diff --git a/docs/INSPECTION.md b/docs/INSPECTION.md
+index 5f73aef..f8a2c1b 100644
+--- a/docs/INSPECTION.md
++++ b/docs/INSPECTION.md
+@@ -1,4 +1,4 @@
+-# Tree inspection (BT9.1–BT9.2)
++# Tree inspection (BT9.1–BT9.3)
+ 
+ Include `breeze_inspect.h` and link the ordinary `breeze::breeze` target.
+ Inspection is a read-only operation on a live finalized tree. Node indices are
+@@ -87,3 +87,56 @@ without metadata, O(log M) with M annotated nodes. The tree header contains
+ one extra pointer; node and instance layouts are unchanged. There are no
+ metadata reads during tick or cancellation. Builder reset releases copied
+ names and retains vector capacity for reuse; destruction releases everything.
++
++## Instance execution-state inspection (BT9.3)
++
++`breeze_instance_inspect_node(instance, index, &info)` reads local interpreter
++state into a `breeze_node_state_info_t` value. The index is the same preorder
++index used for definition inspection. The state-kind tag determines the valid
++union member; use definition inspection to distinguish nodes sharing a state
++kind (for example Repeat and Retry). Stateless nodes return STATE_NONE, which
++means no local interpreter state, not that they are inactive or unsuccessful.
++
++| State kind (BREEZE_INSPECT_STATE_ prefix) | Valid state member |
++|---|---|
++| NONE | None |
++| ACTION | action_active: outstanding activation |
++| COMPOSITE | running_child: direct child's preorder index, or SIZE_MAX |
++| PARALLEL | parallel_child_count: number of direct children |
++| REPETITION | completed: finite Repeat/Retry progress |
++| TIMEOUT | evaluated: consumed evaluations in outstanding activation |
++| TIMEOUT_TIME | timeout_time: active, started, previous |
++| COOLDOWN | remaining: number of future blocked decorator visits |
++| COOLDOWN_TIME | cooldown_time: running, cooling, started, previous |
++
++`breeze_instance_inspect_parallel_child(instance, index, ordinal, &state)`
++reads one cached child result in constant time. The ordinal is the zero-based
++position among direct children, not the child's preorder index. PENDING means
++no result retained in the current activation. RUNNING, SUCCESS and FAILURE
++are cached results of that activation, not historical statuses. The cache
++resets after terminal Parallel completion or cancellation.
++
++Timed fields contain *observed* simulation timestamps, never a freshly sampled
++clock. For TimeoutTime, started/previous are meaningful only while active.
++For CooldownTime, started is meaningful only while cooling; previous is
++meaningful while running or cooling. A stored cooling flag may remain true
++long after the interval has expired if the decorator has not been evaluated.
++A UI may estimate remaining time using a separately supplied compatible
++simulation timestamp, but must not treat that estimate as a runtime decision.
++Invalid clock samples may preserve an existing cooldown. Ordinary subtree
++interruption preserves completed cooldown history; explicit instance abort
++and runtime error recovery clear it.
++
++Both functions are O(1), allocation-free, callback-free and read-only. They
++return INVALID_ARGUMENT for null arguments, invalid indices or a non-Parallel
++node/invalid child ordinal in the child accessor. Valid calls on a busy
++instance return BUSY, including calls from its own action callbacks. Outputs
++are unchanged on error. The caller must protect instance and tree lifetime and
++synchronize inspection with tick/abort/destroy. The busy flag is not a lock;
++these functions are not safe for concurrent inspection during mutation.
++
++No application action payload is exposed. Standard waiting actions can be
++inspected for their activation flag but their private timing payload is not
++interpreted. There is no general last-status or historical execution-path
++information: optional tracing will address that separately. No node, tree or
++instance layout changes, runtime hooks or additional state are introduced.
+diff --git a/include/breeze_inspect.h b/include/breeze_inspect.h
+index 0588195..1477eab 100644
+--- a/include/breeze_inspect.h
++++ b/include/breeze_inspect.h
+@@ -67,6 +67,69 @@ breeze_error_t breeze_tree_inspect_node(
+     breeze_node_info_t* info
+ );
+ 
++/* Local interpreter state, not a historical evaluation result. */
++typedef enum {
++    BREEZE_INSPECT_STATE_NONE,
++    BREEZE_INSPECT_STATE_ACTION,
++    BREEZE_INSPECT_STATE_COMPOSITE,
++    BREEZE_INSPECT_STATE_PARALLEL,
++    BREEZE_INSPECT_STATE_REPETITION,
++    BREEZE_INSPECT_STATE_TIMEOUT,
++    BREEZE_INSPECT_STATE_TIMEOUT_TIME,
++    BREEZE_INSPECT_STATE_COOLDOWN,
++    BREEZE_INSPECT_STATE_COOLDOWN_TIME,
++} breeze_inspect_state_kind_t;
++
++typedef enum {
++    BREEZE_INSPECT_CHILD_PENDING,
++    BREEZE_INSPECT_CHILD_RUNNING,
++    BREEZE_INSPECT_CHILD_SUCCESS,
++    BREEZE_INSPECT_CHILD_FAILURE,
++} breeze_inspect_child_state_t;
++
++typedef struct {
++    breeze_inspect_state_kind_t kind;
++    union {
++        bool action_active;
++        size_t running_child; /* Preorder index; SIZE_MAX means no cursor. */
++        size_t parallel_child_count;
++        size_t completed; /* Finite Repeat/Retry progress. */
++        size_t evaluated; /* Timeout progress. */
++        struct {
++            bool active;
++            double started;
++            double previous;
++        } timeout_time;
++        size_t remaining; /* Cooldown: future blocked visits. */
++        struct {
++            bool running;
++            bool cooling;
++            double started; /* Meaningful only when cooling. */
++            double previous; /* Meaningful when running or cooling. */
++        } cooldown_time;
++    } state;
++} breeze_node_state_info_t;
++
++/* Inspect a quiescent instance. No callbacks, allocation or mutation.
++ * Timed state reflects the last observed sample, not the current clock.
++ * Returns BUSY during tick/abort callbacks. Caller synchronizes concurrent
++ * access and lifetime. Output is unchanged on error. O(1). */
++breeze_error_t breeze_instance_inspect_node(
++    const breeze_instance_t* instance,
++    size_t index,
++    breeze_node_state_info_t* info
++);
++
++/* Cached Parallel state, by zero-based direct-child ordinal (not preorder
++ * index). PENDING means no cached result in the current activation.
++ * Terminal Parallel completion resets the cache. Same rules as above. */
++breeze_error_t breeze_instance_inspect_parallel_child(
++    const breeze_instance_t* instance,
++    size_t index,
++    size_t ordinal,
++    breeze_inspect_child_state_t* state
++);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/inspect.c b/src/inspect.c
+index 3cf03d0..b7a6276 100644
+--- a/src/inspect.c
++++ b/src/inspect.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "breeze_inspect.h"
+-#include "tree.h"
++#include "instance.h"
+ 
+ breeze_error_t breeze_tree_inspect_node(
+     const breeze_tree_t* tree,
+@@ -104,3 +104,122 @@ breeze_error_t breeze_tree_inspect_node(
+     *info = result;
+     return BREEZE_ERROR_NONE;
+ }
++
++breeze_error_t breeze_instance_inspect_node(
++    const breeze_instance_t* instance,
++    size_t index,
++    breeze_node_state_info_t* info
++)
++{
++    if (!instance || !info || index >= instance->tree->node_count) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++    if (instance->busy) {
++        return BREEZE_ERROR_BUSY;
++    }
++
++    const breeze_node_t* node = &instance->tree->nodes[index];
++    const void* state = node->state_offset == BREEZE_INVALID_STATE_OFFSET
++        ? NULL : instance->memory + node->state_offset;
++    breeze_node_state_info_t result = {0};
++
++    switch (node->type) {
++        case BREEZE_NODE_ACTION:
++            result.kind = BREEZE_INSPECT_STATE_ACTION;
++            result.state.action_active = ((const breeze_action_state_t*)state)->active;
++            break;
++        case BREEZE_NODE_SEQUENCE:
++        case BREEZE_NODE_SELECTOR: {
++            result.kind = BREEZE_INSPECT_STATE_COMPOSITE;
++            const breeze_node_index_t child = ((const breeze_composite_state_t*)state)->running_child;
++            result.state.running_child = child == BREEZE_INVALID_NODE_INDEX ? SIZE_MAX : child;
++            break;
++        }
++        case BREEZE_NODE_PARALLEL:
++            result.kind = BREEZE_INSPECT_STATE_PARALLEL;
++            result.state.parallel_child_count = node->data.parallel.child_count;
++            break;
++        case BREEZE_NODE_REPEAT:
++        case BREEZE_NODE_RETRY:
++            result.kind = BREEZE_INSPECT_STATE_REPETITION;
++            result.state.completed = ((const breeze_repetition_state_t*)state)->completed;
++            break;
++        case BREEZE_NODE_TIMEOUT:
++            result.kind = BREEZE_INSPECT_STATE_TIMEOUT;
++            result.state.evaluated = ((const breeze_timeout_state_t*)state)->evaluated;
++            break;
++        case BREEZE_NODE_TIMEOUT_TIME: {
++            const breeze_timeout_time_state_t* time = state;
++            result.kind = BREEZE_INSPECT_STATE_TIMEOUT_TIME;
++            result.state.timeout_time.active = time->active;
++            result.state.timeout_time.started = time->started;
++            result.state.timeout_time.previous = time->previous;
++            break;
++        }
++        case BREEZE_NODE_COOLDOWN:
++            result.kind = BREEZE_INSPECT_STATE_COOLDOWN;
++            result.state.remaining = ((const breeze_cooldown_state_t*)state)->remaining;
++            break;
++        case BREEZE_NODE_COOLDOWN_TIME: {
++            const breeze_cooldown_time_state_t* time = state;
++            result.kind = BREEZE_INSPECT_STATE_COOLDOWN_TIME;
++            result.state.cooldown_time.running = time->running;
++            result.state.cooldown_time.cooling = time->cooling;
++            result.state.cooldown_time.started = time->started;
++            result.state.cooldown_time.previous = time->previous;
++            break;
++        }
++        case BREEZE_NODE_CONDITION:
++        case BREEZE_NODE_INVERTER:
++        case BREEZE_NODE_SUCCEEDER:
++        case BREEZE_NODE_FAILER:
++        case BREEZE_NODE_REPEAT_FOREVER:
++        case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
++        case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
++            result.kind = BREEZE_INSPECT_STATE_NONE;
++            break;
++        default:
++            return BREEZE_ERROR_UNSUPPORTED_NODE;
++    }
++
++    *info = result;
++    return BREEZE_ERROR_NONE;
++}
++
++breeze_error_t breeze_instance_inspect_parallel_child(
++    const breeze_instance_t* instance,
++    size_t index,
++    size_t ordinal,
++    breeze_inspect_child_state_t* state
++)
++{
++    if (!instance || !state || index >= instance->tree->node_count) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++    if (instance->busy) {
++        return BREEZE_ERROR_BUSY;
++    }
++    const breeze_node_t* node = &instance->tree->nodes[index];
++    if (node->type != BREEZE_NODE_PARALLEL || ordinal >= node->data.parallel.child_count) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++    const breeze_parallel_child_state_t* children =
++        (const void*)(instance->memory + node->state_offset);
++    switch (children[ordinal]) {
++        case BREEZE_PARALLEL_CHILD_PENDING:
++            *state = BREEZE_INSPECT_CHILD_PENDING;
++            break;
++        case BREEZE_PARALLEL_CHILD_RUNNING:
++            *state = BREEZE_INSPECT_CHILD_RUNNING;
++            break;
++        case BREEZE_PARALLEL_CHILD_SUCCESS:
++            *state = BREEZE_INSPECT_CHILD_SUCCESS;
++            break;
++        case BREEZE_PARALLEL_CHILD_FAILURE:
++            *state = BREEZE_INSPECT_CHILD_FAILURE;
++            break;
++        default:
++            return BREEZE_ERROR_INVALID_STATUS;
++    }
++    return BREEZE_ERROR_NONE;
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ee5fb3b..1ce7c20 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -50,3 +50,5 @@ breeze_add_test(test_cooldown test_cooldown.c)
+ breeze_add_test(test_unbounded_repetition test_unbounded_repetition.c)
+ 
+ breeze_add_test(test_inspect test_inspect.c)
++
++breeze_add_test(test_instance_inspect test_instance_inspect.c)
+diff --git a/tests/test_instance_inspect.c b/tests/test_instance_inspect.c
+new file mode 100644
+index 0000000..816429a
+--- /dev/null
++++ b/tests/test_instance_inspect.c
+@@ -0,0 +1,366 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_inspect.h"
++#include "unity.h"
++
++static breeze_builder_t* builder;
++static breeze_tree_t* tree;
++static breeze_instance_t* instance;
++static breeze_instance_t* other;
++static unsigned calls;
++static unsigned clocks;
++static double now;
++static bool gate;
++static bool check_busy;
++static breeze_status_t action_result;
++
++void setUp(void)
++{
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    tree = NULL;
++    instance = NULL;
++    other = NULL;
++    calls = clocks = 0;
++    now = 0;
++    gate = false;
++    check_busy = false;
++    action_result = BREEZE_RUNNING;
++}
++
++void tearDown(void)
++{
++    breeze_instance_destroy(other);
++    breeze_instance_destroy(instance);
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
++static void busy_check(void)
++{
++    if (check_busy) {
++        breeze_node_state_info_t info = {.kind = BREEZE_INSPECT_STATE_COOLDOWN};
++        breeze_inspect_child_state_t child = BREEZE_INSPECT_CHILD_FAILURE;
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_BUSY, breeze_instance_inspect_node(instance, 0, &info));
++        TEST_ASSERT_EQUAL_INT(BREEZE_INSPECT_STATE_COOLDOWN, info.kind);
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_BUSY, breeze_instance_inspect_parallel_child(instance, 0, 0, &child));
++        TEST_ASSERT_EQUAL_INT(BREEZE_INSPECT_CHILD_FAILURE, child);
++    }
++}
++
++static breeze_status_t action(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    (void)state;
++    ++calls;
++    busy_check();
++    return action_result;
++}
++
++static void on_exit(void* context, const void* parameters, void* state, breeze_exit_reason_t reason)
++{
++    (void)context;
++    (void)parameters;
++    (void)state;
++    (void)reason;
++    busy_check();
++}
++
++static bool condition(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    ++calls;
++    return gate;
++}
++
++static double clock_seconds(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    ++clocks;
++    return now;
++}
++
++static void leaf(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &(breeze_action_desc_t){.tick = action, .exit = on_exit}));
++}
++
++static void end(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++}
++
++static void build(void)
++{
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    instance = breeze_instance_create(tree, NULL);
++    TEST_ASSERT_NOT_NULL(instance);
++}
++
++static breeze_node_state_info_t inspect(size_t index, breeze_inspect_state_kind_t kind)
++{
++    breeze_node_state_info_t info;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_inspect_node(instance, index, &info));
++    TEST_ASSERT_EQUAL_INT(kind, info.kind);
++    return info;
++}
++
++static void tick(breeze_status_t expected)
++{
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(expected, status);
++}
++
++static void abort_instance(void)
++{
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++}
++
++static void test_composite_and_action(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    leaf();
++    end();
++    build();
++    gate = true;
++    TEST_ASSERT_EQUAL_UINT64(SIZE_MAX, inspect(0, BREEZE_INSPECT_STATE_COMPOSITE).state.running_child);
++    inspect(1, BREEZE_INSPECT_STATE_NONE);
++    TEST_ASSERT_FALSE(inspect(2, BREEZE_INSPECT_STATE_ACTION).state.action_active);
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++    tick(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT64(2, inspect(0, BREEZE_INSPECT_STATE_COMPOSITE).state.running_child);
++    TEST_ASSERT_TRUE(inspect(2, BREEZE_INSPECT_STATE_ACTION).state.action_active);
++    other = breeze_instance_create(tree, NULL);
++    TEST_ASSERT_NOT_NULL(other);
++    breeze_node_state_info_t info;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_inspect_node(other, 2, &info));
++    TEST_ASSERT_FALSE(info.state.action_active);
++    TEST_ASSERT_EQUAL_UINT(2, calls);
++    abort_instance();
++    TEST_ASSERT_FALSE(inspect(2, BREEZE_INSPECT_STATE_ACTION).state.action_active);
++    TEST_ASSERT_EQUAL_UINT64(SIZE_MAX, inspect(0, BREEZE_INSPECT_STATE_COMPOSITE).state.running_child);
++}
++
++static void child_state(size_t ordinal, breeze_inspect_child_state_t expected)
++{
++    breeze_inspect_child_state_t state;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_inspect_parallel_child(instance, 0, ordinal, &state));
++    TEST_ASSERT_EQUAL_INT(expected, state);
++}
++
++static void test_parallel_cache_and_busy(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    leaf();
++    end();
++    build();
++    gate = true;
++    check_busy = true;
++    TEST_ASSERT_EQUAL_UINT64(2, inspect(0, BREEZE_INSPECT_STATE_PARALLEL).state.parallel_child_count);
++    child_state(0, BREEZE_INSPECT_CHILD_PENDING);
++    child_state(1, BREEZE_INSPECT_CHILD_PENDING);
++    tick(BREEZE_RUNNING);
++    child_state(0, BREEZE_INSPECT_CHILD_SUCCESS);
++    child_state(1, BREEZE_INSPECT_CHILD_RUNNING);
++    abort_instance();
++    child_state(0, BREEZE_INSPECT_CHILD_PENDING);
++    child_state(1, BREEZE_INSPECT_CHILD_PENDING);
++    tick(BREEZE_RUNNING);
++    action_result = BREEZE_SUCCESS;
++    tick(BREEZE_SUCCESS);
++    child_state(0, BREEZE_INSPECT_CHILD_PENDING);
++    child_state(1, BREEZE_INSPECT_CHILD_PENDING);
++}
++
++static void test_parallel_failure_cache(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ANY));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    leaf();
++    end();
++    build();
++    tick(BREEZE_RUNNING);
++    child_state(0, BREEZE_INSPECT_CHILD_FAILURE);
++    child_state(1, BREEZE_INSPECT_CHILD_RUNNING);
++    action_result = BREEZE_SUCCESS;
++    tick(BREEZE_SUCCESS);
++    child_state(0, BREEZE_INSPECT_CHILD_PENDING);
++}
++
++static void test_repetition_and_timeout(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 3));
++    TEST_ASSERT_TRUE(breeze_builder_repeat(builder, 10));
++    leaf();
++    end();
++    end();
++    build();
++    action_result = BREEZE_SUCCESS;
++    tick(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT64(1, inspect(0, BREEZE_INSPECT_STATE_TIMEOUT).state.evaluated);
++    TEST_ASSERT_EQUAL_UINT64(1, inspect(1, BREEZE_INSPECT_STATE_REPETITION).state.completed);
++    tick(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT64(2, inspect(1, BREEZE_INSPECT_STATE_REPETITION).state.completed);
++    tick(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT64(0, inspect(0, BREEZE_INSPECT_STATE_TIMEOUT).state.evaluated);
++    TEST_ASSERT_EQUAL_UINT64(0, inspect(1, BREEZE_INSPECT_STATE_REPETITION).state.completed);
++}
++
++static void test_timed_timeout(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 5, clock_seconds, NULL));
++    leaf();
++    end();
++    build();
++    TEST_ASSERT_FALSE(inspect(0, BREEZE_INSPECT_STATE_TIMEOUT_TIME).state.timeout_time.active);
++    now = 10;
++    tick(BREEZE_RUNNING);
++    now = 12;
++    tick(BREEZE_RUNNING);
++    now = 99;
++    breeze_node_state_info_t info = inspect(0, BREEZE_INSPECT_STATE_TIMEOUT_TIME);
++    TEST_ASSERT_TRUE(info.state.timeout_time.active);
++    TEST_ASSERT_TRUE(info.state.timeout_time.started == 10);
++    TEST_ASSERT_TRUE(info.state.timeout_time.previous == 12);
++    TEST_ASSERT_EQUAL_UINT(2, clocks);
++    TEST_ASSERT_EQUAL_UINT(2, calls);
++    tick(BREEZE_FAILURE);
++    TEST_ASSERT_FALSE(inspect(0, BREEZE_INSPECT_STATE_TIMEOUT_TIME).state.timeout_time.active);
++}
++
++static void test_cooldown_ticks(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_cooldown(builder, 3));
++    leaf();
++    end();
++    build();
++    action_result = BREEZE_SUCCESS;
++    tick(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT64(3, inspect(0, BREEZE_INSPECT_STATE_COOLDOWN).state.remaining);
++    tick(BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT64(2, inspect(0, BREEZE_INSPECT_STATE_COOLDOWN).state.remaining);
++    abort_instance();
++    TEST_ASSERT_EQUAL_UINT64(0, inspect(0, BREEZE_INSPECT_STATE_COOLDOWN).state.remaining);
++}
++
++static void test_cooldown_history(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_selector(builder, BREEZE_COMPOSITE_REACTIVE));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_cooldown_time(builder, 5, clock_seconds, NULL));
++    leaf();
++    end();
++    end();
++    build();
++    now = 10;
++    tick(BREEZE_RUNNING);
++    breeze_node_state_info_t info = inspect(2, BREEZE_INSPECT_STATE_COOLDOWN_TIME);
++    TEST_ASSERT_TRUE(info.state.cooldown_time.running);
++    TEST_ASSERT_FALSE(info.state.cooldown_time.cooling);
++    now = 11;
++    action_result = BREEZE_SUCCESS;
++    tick(BREEZE_SUCCESS);
++    now = 12;
++    tick(BREEZE_FAILURE);
++    now = 20;
++    gate = true;
++    tick(BREEZE_SUCCESS);
++    info = inspect(2, BREEZE_INSPECT_STATE_COOLDOWN_TIME);
++    TEST_ASSERT_TRUE(info.state.cooldown_time.cooling);
++    TEST_ASSERT_FALSE(info.state.cooldown_time.running);
++    TEST_ASSERT_TRUE(info.state.cooldown_time.started == 11);
++    TEST_ASSERT_TRUE(info.state.cooldown_time.previous == 12);
++    TEST_ASSERT_EQUAL_UINT(3, clocks);
++    abort_instance();
++    TEST_ASSERT_FALSE(inspect(2, BREEZE_INSPECT_STATE_COOLDOWN_TIME).state.cooldown_time.cooling);
++}
++
++static void test_reactive_preemption(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_selector(builder, BREEZE_COMPOSITE_REACTIVE));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_cooldown_time(builder, 5, clock_seconds, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_succeeder(builder));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    end();
++    end();
++    leaf();
++    end();
++    end();
++    build();
++    now = 10;
++    tick(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT64(2, inspect(0, BREEZE_INSPECT_STATE_COMPOSITE).state.running_child);
++    TEST_ASSERT_EQUAL_UINT64(6, inspect(2, BREEZE_INSPECT_STATE_COMPOSITE).state.running_child);
++    TEST_ASSERT_TRUE(inspect(6, BREEZE_INSPECT_STATE_ACTION).state.action_active);
++    TEST_ASSERT_TRUE(inspect(3, BREEZE_INSPECT_STATE_COOLDOWN_TIME).state.cooldown_time.cooling);
++    gate = true;
++    now = 11;
++    tick(BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT64(SIZE_MAX, inspect(2, BREEZE_INSPECT_STATE_COMPOSITE).state.running_child);
++    TEST_ASSERT_FALSE(inspect(6, BREEZE_INSPECT_STATE_ACTION).state.action_active);
++    TEST_ASSERT_TRUE(inspect(3, BREEZE_INSPECT_STATE_COOLDOWN_TIME).state.cooldown_time.cooling);
++    TEST_ASSERT_EQUAL_UINT(1, clocks);
++    abort_instance();
++    TEST_ASSERT_FALSE(inspect(3, BREEZE_INSPECT_STATE_COOLDOWN_TIME).state.cooldown_time.cooling);
++}
++
++static void test_retry_and_error_reset(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_retry(builder, 5));
++    leaf();
++    end();
++    build();
++    action_result = BREEZE_FAILURE;
++    tick(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT64(1, inspect(0, BREEZE_INSPECT_STATE_REPETITION).state.completed);
++    action_result = (breeze_status_t)99;
++    breeze_status_t status = BREEZE_SUCCESS;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STATUS, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_SUCCESS, status);
++    TEST_ASSERT_EQUAL_UINT64(0, inspect(0, BREEZE_INSPECT_STATE_REPETITION).state.completed);
++    TEST_ASSERT_FALSE(inspect(1, BREEZE_INSPECT_STATE_ACTION).state.action_active);
++}
++
++static void test_stateless_and_invalid(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_repeat_forever(builder));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++    end();
++    build();
++    inspect(0, BREEZE_INSPECT_STATE_NONE);
++    inspect(1, BREEZE_INSPECT_STATE_NONE);
++    breeze_node_state_info_t info = {.kind = BREEZE_INSPECT_STATE_TIMEOUT, .state.evaluated = 42};
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_instance_inspect_node(NULL, 0, &info));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_instance_inspect_node(instance, SIZE_MAX, &info));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_instance_inspect_node(instance, 0, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_INSPECT_STATE_TIMEOUT, info.kind);
++    TEST_ASSERT_EQUAL_UINT64(42, info.state.evaluated);
++    breeze_inspect_child_state_t child = BREEZE_INSPECT_CHILD_RUNNING;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_instance_inspect_parallel_child(instance, 0, 0, &child));
++    TEST_ASSERT_EQUAL_INT(BREEZE_INSPECT_CHILD_RUNNING, child);
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_composite_and_action);
++    RUN_TEST(test_parallel_cache_and_busy);
++    RUN_TEST(test_parallel_failure_cache);
++    RUN_TEST(test_repetition_and_timeout);
++    RUN_TEST(test_timed_timeout);
++    RUN_TEST(test_cooldown_ticks);
++    RUN_TEST(test_cooldown_history);
++    RUN_TEST(test_reactive_preemption);
++    RUN_TEST(test_retry_and_error_reset);
++    RUN_TEST(test_stateless_and_invalid);
++    return UNITY_END();
++}

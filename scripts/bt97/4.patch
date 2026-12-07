@@ -1,0 +1,627 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e5a7a0b..49c5a3e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -21,6 +21,7 @@ option(BREEZE_BUILD_TESTS "Build unit tests" ${BREEZE_STANDALONE})
+ option(BREEZE_BUILD_BENCHMARKS "Build benchmarks" OFF)
+ option(BREEZE_BUILD_EXAMPLES "Build examples" OFF)
+ option(BREEZE_ENABLE_SANITIZERS "Enable sanitizers" OFF)
++option(BREEZE_ENABLE_TRACE "Enable execution tracing" OFF)
+ option(BREEZE_ENABLE_LTO "Enable link-time optimization" OFF)
+ 
+ # Compiler configuration for first-party targets.
+@@ -48,6 +49,7 @@ add_library(breeze STATIC
+     src/cancel.c
+     src/std.c
+     src/inspect.c
++    src/trace.c
+ )
+ 
+ add_library(breeze::breeze ALIAS breeze)
+@@ -64,6 +66,10 @@ target_include_directories(breeze
+ 
+ breeze_configure_target(breeze)
+ 
++if(BREEZE_ENABLE_TRACE)
++    target_compile_definitions(breeze PUBLIC BREEZE_ENABLE_TRACE=1)
++endif()
++
+ # Sanitizers.
+ if(BREEZE_ENABLE_SANITIZERS)
+     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+diff --git a/docs/TRACING.md b/docs/TRACING.md
+new file mode 100644
+index 0000000..8c4f358
+--- /dev/null
++++ b/docs/TRACING.md
+@@ -0,0 +1,116 @@
++# Optional execution tracing (BT9.4)
++
++Tracing provides historical execution events, distinct from the definition and
++quiescent instance snapshots in `breeze_inspect.h`. The library does not retain
++an event history or a last-status array.
++
++## Build configurations
++
++`BREEZE_ENABLE_TRACE` is a CMake option, OFF by default. Both configurations
++expose `breeze_trace.h` and the same public tracing functions. Query
++`breeze_trace_supported()` before installing a sink. In an OFF build,
++installing a non-null sink returns `BREEZE_ERROR_UNSUPPORTED_FEATURE`; detaching
++is permitted. Null instances return `BREEZE_ERROR_INVALID_ARGUMENT`, and busy
++instances return `BREEZE_ERROR_BUSY` in either configuration.
++
++```sh
++cmake -S . -B build/trace -DBREEZE_ENABLE_TRACE=ON \
++    -DBREEZE_BUILD_TESTS=ON -DBREEZE_BUILD_EXAMPLES=ON
++cmake --build build/trace --parallel
++ctest --test-dir build/trace --output-on-failure
++```
++
++The enabled build adds two pointers to each private instance header, even for
++instances without a sink. The enabled runtime performs sink checks; it is not
++intended to be identical in performance to the disabled build. Do not mix
++objects compiled with different private instance layouts. The CMake target
++propagates the tracing definition to consumers of private headers. For manual
++builds, use the same setting in all translation units.
++
++## Event sink
++
++```c
++#include <breeze_trace.h>
++#include <stdio.h>
++
++static void on_event(
++    const breeze_instance_t* instance,
++    const breeze_trace_event_t* event,
++    void* context
++)
++{
++    (void)instance;
++    (void)context;
++    if (event->kind == BREEZE_TRACE_NODE_RESULT &&
++        event->error == BREEZE_ERROR_NONE) {
++        printf("node %zu: status %d\n", event->index, (int)event->status);
++    }
++}
++```
++
++Attach to a quiescent instance using
++`breeze_instance_set_trace(instance, on_event, context)`. A NULL sink detaches.
++The sink and context are per-instance; the context is borrowed and must remain
++valid until detachment or until destruction returns. Attachment does not
++synthesize events for an already active tree. An application can copy events
++into a preallocated array/ring buffer or forward them to its own tools.
++
++The sink is synchronous, runs on the calling thread and receives an event
++pointer valid only for the duration of that call. Copy the record if retaining
++it. The instance is busy during every notification; same-instance tick,
++abort, tracing attachment and state inspection are rejected, and destruction
++is ignored under the existing busy guard. Immutable definition inspection is
++allowed. Do not mutate application state in the sink if observational behavior
++is desired. Do not escape callbacks with longjmp. Synchronize instance access
++and shared sink state externally; the busy flag is not a lock.
++
++## Event contract
++
++| Event | Index | Payload and ordering |
++|---|---|---|
++| TICK_BEGIN | NO_NODE | After busy guard acquired, before root visit |
++| NODE_ENTER | Preorder node index | Before evaluating a node, even if evaluation returns an error |
++| ACTION_ENTER | Action index | After setting active, before optional application enter callback |
++| ACTION_EXIT | Action index | After clearing active and invoking optional application exit callback; reason valid |
++| NODE_RESULT | Evaluated node index | After evaluation; error valid, status valid only on error NONE |
++| SUBTREE_ABORT | Subtree root index | Before internal cancellation traversal, even if no active actions |
++| INSTANCE_RESET | NO_NODE | Before full reset traversal (explicit abort, error recovery, destruction) |
++| TICK_END | NO_NODE | After root result and any error recovery, before releasing busy guard |
++
++`BREEZE_TRACE_NO_NODE` equals `SIZE_MAX`. Only NODE_RESULT and TICK_END
++carry meaningful error/status fields; only ACTION_EXIT carries a meaningful
++exit reason. Other fields are placeholders. No events are emitted for a
++rejected tick or abort. Each actual node visit emits an enter/result pair,
++including failures of the interpreter itself. Errors propagate up the stack;
++reset events occur after the root's error result and before TICK_END.
++
++A node result describes a past evaluation, not a guarantee of current
++activation. In particular, a running child can be cancelled later during the
++same tick. Cached Parallel children do not emit another node evaluation when
++skipped. An aborted node is not evaluated again just to report cancellation;
++use SUBTREE_ABORT and ACTION_EXIT to update an application-maintained view.
++Full reset clears behavioral history; subtree abort preserves completed
++cooldowns. Destruction emits reset and any outstanding aborted action exits,
++without a synthetic root tick. Keep the sink alive until destroy returns, or
++detach first if shutdown events are not needed.
++
++## Verification
++
++GCC and Clang Release and ASan/UBSan builds, tracing ON and OFF, each passed
++all 22 CTest targets (176 target executions). The trace tests cover capability
++handling, event order, optional action callbacks, timeout cancellation,
++invalid-status recovery, independent sinks, detachment, explicit reset,
++destruction and busy-guard rejection. ON and OFF builds also compiled the
++existing benchmark targets.
++
++With `-std=c17 -O3 -DNDEBUG` and strict warnings, the `.text` sections of
++runtime.c, cancel.c and instance.c compiled without tracing were byte-identical
++to BT9.3 under both tested compilers. This is a scoped object-code comparison,
++not a linked executable or controlled performance benchmark. On tested x86-64,
++instance headers are 32 bytes OFF and 48 bytes ON, node definitions remain
++72 bytes in both. No extra execution-state bytes or library allocations are
++introduced during ticking.
++
++Controlled performance measurements, LTO and other platforms remain outside
++this increment's verification. Measure enabled tracing with representative
++sink implementations during BT9 acceptance.
+diff --git a/include/breeze.h b/include/breeze.h
+index e2ef96a..53c7f13 100644
+--- a/include/breeze.h
++++ b/include/breeze.h
+@@ -51,6 +51,7 @@ typedef enum {
+     BREEZE_ERROR_UNSUPPORTED_NODE,
+     BREEZE_ERROR_INVALID_STATUS,
+     BREEZE_ERROR_BUSY,
++    BREEZE_ERROR_UNSUPPORTED_FEATURE,
+ } breeze_error_t;
+ 
+ /* Application-controlled simulation clock, in seconds. */
+diff --git a/include/breeze_trace.h b/include/breeze_trace.h
+new file mode 100644
+index 0000000..9ec54d7
+--- /dev/null
++++ b/include/breeze_trace.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_TRACE_H
++#define BREEZE_TRACE_H
++
++#include "breeze.h"
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define BREEZE_TRACE_NO_NODE SIZE_MAX
++
++typedef enum {
++    BREEZE_TRACE_TICK_BEGIN,
++    BREEZE_TRACE_TICK_END,
++    BREEZE_TRACE_NODE_ENTER,
++    BREEZE_TRACE_NODE_RESULT,
++    BREEZE_TRACE_ACTION_ENTER,
++    BREEZE_TRACE_ACTION_EXIT,
++    BREEZE_TRACE_SUBTREE_ABORT,
++    BREEZE_TRACE_INSTANCE_RESET,
++} breeze_trace_kind_t;
++
++typedef struct {
++    breeze_trace_kind_t kind;
++    size_t index;
++    /* Only NODE_RESULT and TICK_END: status valid when error == NONE. */
++    breeze_error_t error;
++    breeze_status_t status;
++    /* Only ACTION_EXIT. */
++    breeze_exit_reason_t reason;
++} breeze_trace_event_t;
++
++/* Synchronous notification. Event pointer is valid only during the call.
++ * Instance is busy; do not mutate/destroy it or retain the event pointer. */
++typedef void (*breeze_trace_fn)(
++    const breeze_instance_t* instance,
++    const breeze_trace_event_t* event,
++    void* context
++);
++
++bool breeze_trace_supported(void);
++/* NULL sink detaches. Context is borrowed. Unsupported builds reject non-NULL sinks. */
++breeze_error_t breeze_instance_set_trace(
++    breeze_instance_t* instance,
++    breeze_trace_fn sink,
++    void* context
++);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* BREEZE_TRACE_H */
+diff --git a/src/action.h b/src/action.h
+index 7c5e5b9..deebcca 100644
+--- a/src/action.h
++++ b/src/action.h
+@@ -3,6 +3,7 @@
+ #define BREEZE_ACTION_H
+ 
+ #include "instance.h"
++#include "trace.h"
+ 
+ /* Shared action completion logic; keep state transition before the callback. */
+ static void finish_action(
+@@ -25,6 +26,8 @@ static void finish_action(
+             reason
+         );
+     }
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_ACTION_EXIT,
++        .index = (size_t)(node - instance->tree->nodes), .reason = reason);
+ }
+ 
+ #endif /* BREEZE_ACTION_H */
+diff --git a/src/breeze.c b/src/breeze.c
+index e3bba8c..0ff4005 100644
+--- a/src/breeze.c
++++ b/src/breeze.c
+@@ -29,6 +29,8 @@ const char* breeze_error_string(breeze_error_t error)
+             return "Invalid callback status";
+         case BREEZE_ERROR_BUSY:
+             return "Instance is busy";
++        case BREEZE_ERROR_UNSUPPORTED_FEATURE:
++            return "Unsupported feature";
+         default:
+             return "Unknown error";
+     }
+diff --git a/src/cancel.c b/src/cancel.c
+index 0e3a852..4467eed 100644
+--- a/src/cancel.c
++++ b/src/cancel.c
+@@ -132,11 +132,13 @@ void breeze_runtime_abort_subtree(
+     breeze_node_index_t root
+ )
+ {
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_SUBTREE_ABORT, .index = root);
+     abort_range(instance, root, false);
+ }
+ 
+ void breeze_runtime_reset(breeze_instance_t* instance)
+ {
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_INSTANCE_RESET, .index = BREEZE_TRACE_NO_NODE);
+     abort_range(instance, 0, true);
+ }
+ 
+diff --git a/src/instance.h b/src/instance.h
+index ef391a5..6b0c1f5 100644
+--- a/src/instance.h
++++ b/src/instance.h
+@@ -3,12 +3,19 @@
+ #define BREEZE_INSTANCE_H
+ 
+ #include "state.h"
++#ifdef BREEZE_ENABLE_TRACE
++#include "breeze_trace.h"
++#endif
+ 
+ struct breeze_instance {
+     const breeze_tree_t* tree;
+     void* context;
+     unsigned char* memory;
+     bool busy;
++#ifdef BREEZE_ENABLE_TRACE
++    breeze_trace_fn trace_sink;
++    void* trace_context;
++#endif
+ };
+ 
+ /* Offsets originate from the validated, finalized definition. */
+diff --git a/src/runtime.c b/src/runtime.c
+index 384f16b..2807244 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -29,6 +29,8 @@ static breeze_error_t tick_action(
+ 
+     if (!state->active) {
+         state->active = true;
++        BREEZE_TRACE(instance, .kind = BREEZE_TRACE_ACTION_ENTER,
++            .index = (size_t)(node - instance->tree->nodes));
+ 
+         if (desc->enter) {
+             desc->enter(instance->context, desc->parameters, user_state);
+@@ -413,7 +415,11 @@ static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_extended_decorator(
+     }
+ }
+ 
++#ifdef BREEZE_ENABLE_TRACE
++static breeze_error_t tick_node_impl(
++#else
+ static breeze_error_t tick_node(
++#endif
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t* status
+@@ -496,6 +502,21 @@ static breeze_error_t tick_node(
+     }
+ }
+ 
++#ifdef BREEZE_ENABLE_TRACE
++static breeze_error_t tick_node(
++    breeze_instance_t* instance,
++    breeze_node_index_t index,
++    breeze_status_t* status
++)
++{
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_NODE_ENTER, .index = index);
++    const breeze_error_t error = tick_node_impl(instance, index, status);
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_NODE_RESULT, .index = index,
++        .error = error, .status = error == BREEZE_ERROR_NONE ? *status : BREEZE_FAILURE);
++    return error;
++}
++#endif
++
+ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
+ {
+     if (!instance || !status) {
+@@ -507,6 +528,7 @@ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
+     }
+ 
+     instance->busy = true;
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_TICK_BEGIN, .index = BREEZE_TRACE_NO_NODE);
+     breeze_status_t result;
+     const breeze_error_t error = tick_node(instance, 0, &result);
+ 
+@@ -516,6 +538,8 @@ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
+         breeze_runtime_reset(instance);
+     }
+ 
++    BREEZE_TRACE(instance, .kind = BREEZE_TRACE_TICK_END, .index = BREEZE_TRACE_NO_NODE,
++        .error = error, .status = error == BREEZE_ERROR_NONE ? result : BREEZE_FAILURE);
+     instance->busy = false;
+     return error;
+ }
+diff --git a/src/trace.c b/src/trace.c
+new file mode 100644
+index 0000000..823b3c9
+--- /dev/null
++++ b/src/trace.c
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_trace.h"
++#include "instance.h"
++
++bool breeze_trace_supported(void)
++{
++#ifdef BREEZE_ENABLE_TRACE
++    return true;
++#else
++    return false;
++#endif
++}
++
++breeze_error_t breeze_instance_set_trace(
++    breeze_instance_t* instance,
++    breeze_trace_fn sink,
++    void* context
++)
++{
++    if (!instance) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++    if (instance->busy) {
++        return BREEZE_ERROR_BUSY;
++    }
++#ifdef BREEZE_ENABLE_TRACE
++    instance->trace_sink = sink;
++    instance->trace_context = sink ? context : NULL;
++#else
++    (void)context;
++    if (sink) {
++        return BREEZE_ERROR_UNSUPPORTED_FEATURE;
++    }
++#endif
++    return BREEZE_ERROR_NONE;
++}
+diff --git a/src/trace.h b/src/trace.h
+new file mode 100644
+index 0000000..173920a
+--- /dev/null
++++ b/src/trace.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_INTERNAL_TRACE_H
++#define BREEZE_INTERNAL_TRACE_H
++
++#include "instance.h"
++
++#ifdef BREEZE_ENABLE_TRACE
++static inline void breeze_trace_emit(
++    breeze_instance_t* instance,
++    breeze_trace_event_t event
++)
++{
++    if (instance->trace_sink) {
++        instance->trace_sink(instance, &event, instance->trace_context);
++    }
++}
++#define BREEZE_TRACE(instance, ...) \
++    breeze_trace_emit((instance), (breeze_trace_event_t){__VA_ARGS__})
++#else
++#define BREEZE_TRACE(instance, ...) ((void)0)
++#endif
++
++#endif /* BREEZE_INTERNAL_TRACE_H */
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1ce7c20..bd4629f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -52,3 +52,5 @@ breeze_add_test(test_unbounded_repetition test_unbounded_repetition.c)
+ breeze_add_test(test_inspect test_inspect.c)
+ 
+ breeze_add_test(test_instance_inspect test_instance_inspect.c)
++
++breeze_add_test(test_trace test_trace.c)
+diff --git a/tests/test_trace.c b/tests/test_trace.c
+new file mode 100644
+index 0000000..7c325b2
+--- /dev/null
++++ b/tests/test_trace.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_trace.h"
++#include "breeze_inspect.h"
++#include "unity.h"
++
++
++typedef struct {
++    breeze_trace_event_t events[64];
++    size_t count;
++    breeze_status_t next;
++} fixture_t;
++
++void setUp(void) {}
++void tearDown(void) {}
++
++static void sink(const breeze_instance_t* instance, const breeze_trace_event_t* event, void* context)
++{
++    fixture_t* f = context;
++    TEST_ASSERT_TRUE(f->count < 64);
++    f->events[f->count++] = *event;
++    breeze_node_state_info_t info;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_BUSY, breeze_instance_inspect_node(instance, 0, &info));
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_BUSY, breeze_instance_set_trace((breeze_instance_t*)instance, NULL, NULL));
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_BUSY, breeze_instance_abort((breeze_instance_t*)instance));
++    breeze_status_t status = BREEZE_SUCCESS;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_BUSY, breeze_tick((breeze_instance_t*)instance, &status));
++    TEST_ASSERT_EQUAL(BREEZE_SUCCESS, status);
++}
++
++static breeze_status_t action(void* context, const void* parameters, void* state)
++{
++    (void)parameters;
++    (void)state;
++    return ((fixture_t*)context)->next;
++}
++
++static breeze_tree_t* tree(bool timeout)
++{
++    breeze_builder_t* b = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(b);
++    if (timeout) TEST_ASSERT_TRUE(breeze_builder_timeout(b, 2));
++    const breeze_action_desc_t desc = {.tick = action};
++    TEST_ASSERT_TRUE(breeze_builder_action(b, &desc));
++    if (timeout) TEST_ASSERT_TRUE(breeze_builder_end(b));
++    breeze_tree_t* t = breeze_builder_build(b);
++    TEST_ASSERT_NOT_NULL(t);
++    breeze_builder_destroy(b);
++    return t;
++}
++
++static void event(const fixture_t* f, size_t n, breeze_trace_kind_t kind, size_t index)
++{
++    TEST_ASSERT_TRUE(n < f->count);
++    TEST_ASSERT_EQUAL(kind, f->events[n].kind);
++    TEST_ASSERT_EQUAL_UINT64(index, f->events[n].index);
++}
++
++static void test_capability_and_lifecycle(void)
++{
++    fixture_t f = {.next = BREEZE_RUNNING};
++    breeze_tree_t* t = tree(false);
++    breeze_instance_t* i = breeze_instance_create(t, &f);
++    TEST_ASSERT_NOT_NULL(i);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_INVALID_ARGUMENT, breeze_instance_set_trace(NULL, sink, &f));
++    breeze_error_t err = breeze_instance_set_trace(i, sink, &f);
++    TEST_ASSERT_EQUAL(breeze_trace_supported() ? BREEZE_ERROR_NONE : BREEZE_ERROR_UNSUPPORTED_FEATURE, err);
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_tick(i, &status));
++    TEST_ASSERT_EQUAL(BREEZE_RUNNING, status);
++    if (breeze_trace_supported()) {
++        TEST_ASSERT_EQUAL_UINT64(5, f.count);
++        event(&f, 0, BREEZE_TRACE_TICK_BEGIN, SIZE_MAX);
++        event(&f, 1, BREEZE_TRACE_NODE_ENTER, 0);
++        event(&f, 2, BREEZE_TRACE_ACTION_ENTER, 0);
++        event(&f, 3, BREEZE_TRACE_NODE_RESULT, 0);
++        TEST_ASSERT_EQUAL(BREEZE_RUNNING, f.events[3].status);
++        event(&f, 4, BREEZE_TRACE_TICK_END, SIZE_MAX);
++        f.count = 0;
++        f.next = BREEZE_SUCCESS;
++        TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_tick(i, &status));
++        TEST_ASSERT_EQUAL_UINT64(5, f.count);
++        event(&f, 2, BREEZE_TRACE_ACTION_EXIT, 0);
++        TEST_ASSERT_EQUAL(BREEZE_EXIT_SUCCESS, f.events[2].reason);
++        event(&f, 3, BREEZE_TRACE_NODE_RESULT, 0);
++        TEST_ASSERT_EQUAL(BREEZE_SUCCESS, f.events[3].status);
++    } else {
++        TEST_ASSERT_EQUAL_UINT64(0, f.count);
++    }
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_instance_set_trace(i, NULL, NULL));
++    f.count = 0;
++    breeze_instance_destroy(i);
++    TEST_ASSERT_EQUAL_UINT64(0, f.count);
++    breeze_tree_destroy(t);
++}
++
++static void test_timeout_and_error(void)
++{
++    if (!breeze_trace_supported()) return;
++    fixture_t f = {.next = BREEZE_RUNNING};
++    breeze_tree_t* t = tree(true);
++    breeze_instance_t* i = breeze_instance_create(t, &f);
++    TEST_ASSERT_NOT_NULL(i);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_instance_set_trace(i, sink, &f));
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_tick(i, &status));
++    f.count = 0;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_tick(i, &status));
++    TEST_ASSERT_EQUAL(BREEZE_FAILURE, status);
++    TEST_ASSERT_EQUAL_UINT64(8, f.count);
++    event(&f, 3, BREEZE_TRACE_NODE_RESULT, 1);
++    event(&f, 4, BREEZE_TRACE_SUBTREE_ABORT, 1);
++    event(&f, 5, BREEZE_TRACE_ACTION_EXIT, 1);
++    TEST_ASSERT_EQUAL(BREEZE_EXIT_ABORTED, f.events[5].reason);
++    event(&f, 6, BREEZE_TRACE_NODE_RESULT, 0);
++    f.count = 0;
++    f.next = (breeze_status_t)99;
++    status = BREEZE_SUCCESS;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_INVALID_STATUS, breeze_tick(i, &status));
++    TEST_ASSERT_EQUAL(BREEZE_SUCCESS, status);
++    TEST_ASSERT_EQUAL_UINT64(9, f.count);
++    event(&f, 4, BREEZE_TRACE_NODE_RESULT, 1);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_INVALID_STATUS, f.events[4].error);
++    event(&f, 5, BREEZE_TRACE_NODE_RESULT, 0);
++    event(&f, 6, BREEZE_TRACE_INSTANCE_RESET, SIZE_MAX);
++    event(&f, 7, BREEZE_TRACE_ACTION_EXIT, 1);
++    event(&f, 8, BREEZE_TRACE_TICK_END, SIZE_MAX);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_INVALID_STATUS, f.events[8].error);
++    f.count = 0;
++    breeze_instance_destroy(i);
++    TEST_ASSERT_EQUAL_UINT64(1, f.count);
++    event(&f, 0, BREEZE_TRACE_INSTANCE_RESET, SIZE_MAX);
++    breeze_tree_destroy(t);
++}
++
++static void test_independent_sinks_and_explicit_abort(void)
++{
++    if (!breeze_trace_supported()) return;
++    fixture_t a = {.next = BREEZE_RUNNING};
++    fixture_t b = {.next = BREEZE_RUNNING};
++    breeze_tree_t* t = tree(false);
++    breeze_instance_t* ia = breeze_instance_create(t, &a);
++    breeze_instance_t* ib = breeze_instance_create(t, &b);
++    TEST_ASSERT_NOT_NULL(ia);
++    TEST_ASSERT_NOT_NULL(ib);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_instance_set_trace(ia, sink, &a));
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_tick(ib, &status));
++    TEST_ASSERT_EQUAL_UINT64(0, a.count);
++    TEST_ASSERT_EQUAL_UINT64(0, b.count);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_tick(ia, &status));
++    TEST_ASSERT_EQUAL_UINT64(5, a.count);
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_instance_set_trace(ib, sink, &b));
++    TEST_ASSERT_EQUAL(BREEZE_ERROR_NONE, breeze_instance_abort(ib));
++    TEST_ASSERT_EQUAL_UINT64(2, b.count);
++    event(&b, 0, BREEZE_TRACE_INSTANCE_RESET, SIZE_MAX);
++    event(&b, 1, BREEZE_TRACE_ACTION_EXIT, 0);
++    TEST_ASSERT_EQUAL(BREEZE_EXIT_ABORTED, b.events[1].reason);
++    TEST_ASSERT_EQUAL_UINT64(5, a.count);
++    a.count = 0;
++    breeze_instance_destroy(ia);
++    TEST_ASSERT_EQUAL_UINT64(2, a.count);
++    event(&a, 0, BREEZE_TRACE_INSTANCE_RESET, SIZE_MAX);
++    event(&a, 1, BREEZE_TRACE_ACTION_EXIT, 0);
++    breeze_instance_destroy(ib);
++    breeze_tree_destroy(t);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_capability_and_lifecycle);
++    RUN_TEST(test_timeout_and_error);
++    RUN_TEST(test_independent_sinks_and_explicit_abort);
++    return UNITY_END();
++}

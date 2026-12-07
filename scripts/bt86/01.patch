@@ -1,0 +1,952 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index eeae8ee..1e90f56 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -46,6 +46,7 @@ add_library(breeze STATIC
+     src/instance.c
+     src/runtime.c
+     src/cancel.c
++    src/std.c
+ )
+ 
+ add_library(breeze::breeze ALIAS breeze)
+diff --git a/docs/STANDARD_BEHAVIORS.md b/docs/STANDARD_BEHAVIORS.md
+new file mode 100644
+index 0000000..38bf77e
+--- /dev/null
++++ b/docs/STANDARD_BEHAVIORS.md
+@@ -0,0 +1,139 @@
++# Standard behaviors (BT8)
++
++Include `breeze_std.h` in addition to `breeze.h`. The standard behaviors are
++ordinary action and condition nodes, built into `breeze::breeze`; applications
++that do not use them need not change their existing code. No additional runtime
++node types, global state, or library allocations during ticking are introduced.
++
++## Ownership
++
++The configuration structs and any nested parameter objects are borrowed. Keep
++them immutable and alive while a builder or any finalized tree references them.
++Static const configurations are convenient for shared archetypes. Do not pass a
++pointer to a local configuration that goes out of scope before tree destruction.
++Providers receive the application context of the instance being ticked, not the
++builder or tree. Context and RNG ownership remain the application's responsibility.
++All invalid builder configurations produce a sticky `BREEZE_ERROR_INVALID_ARGUMENT`.
++As with the core builder, reset the builder to recover from a sticky error.
++
++## Behavior contracts
++
++| Helper | Result |
++| --- | --- |
++| `breeze_builder_wait_until` | SUCCESS when predicate is true, otherwise RUNNING. |
++| `breeze_builder_wait_while` | SUCCESS when predicate is false, otherwise RUNNING. |
++| `breeze_builder_random_chance` | SUCCESS or FAILURE, using a fresh draw each visit. |
++| `breeze_builder_wait_time` | RUNNING until the requested duration has elapsed, then SUCCESS. |
++| `breeze_builder_random_wait_time` | Select a duration once per activation, then behave like WaitTime. |
++
++The predicate helpers invoke their predicate once per evaluation. They use no
++application-defined persistent state; the normal Action activation flag still
++applies. They do not call the predicate during cancellation or destruction.
++
++Clock providers return finite, nonnegative simulation seconds. They must be
++nondecreasing while an activation is running. A timed wait samples its clock
++once per evaluation, including the first evaluation of an activation. It uses
++elapsed time relative to the first sample, not wall-clock time or tick count.
++Time that advances between ticks counts toward the interval. A zero duration
++succeeds on the first evaluation with a valid time sample. Invalid or backwards
++clock samples cause ordinary FAILURE, not a library error. On terminal completion
++or cancellation, the next activation starts a new interval. Providers are not
++called during construction or cancellation.
++
++Random providers return a uniformly distributed `uint32_t` for the intended
++probabilities. The helpers convert a draw to `u = draw / 2^32`. RandomChance
++succeeds when `u < probability`, with the exact endpoints 0 and 1 requiring no
++draw. Probabilities must be finite and in [0, 1]. The discrete generator limits
++probability resolution to 2^-32. RandomWaitTime interpolates between finite,
++nonnegative ordered bounds using `u`; rounding may produce the upper endpoint.
++Equal bounds need no draw. A random duration is selected only on the first
++valid clock sample of each activation, and retained until completion or abort.
++The clock and random callbacks are required even for zero durations, endpoint
++probabilities and equal bounds, although the RNG is not invoked in those cases.
++
++A reactive composite may evaluate RandomChance repeatedly and displace a running
++branch when its result changes. Use a memory composite if the decision should
++be retained while a later child is running.
++
++## Example
++
++```c
++#include <breeze_std.h>
++
++typedef struct {
++    double simulation_time;
++    bool animation_finished;
++    bool door_blocked;
++    uint32_t rng;
++} agent_t;
++
++static bool animation_finished(void* context, const void* parameters)
++{
++    (void)parameters;
++    return ((agent_t*)context)->animation_finished;
++}
++
++static bool door_blocked(void* context, const void* parameters)
++{
++    (void)parameters;
++    return ((agent_t*)context)->door_blocked;
++}
++
++static double simulation_time(void* context, const void* parameters)
++{
++    (void)parameters;
++    return ((agent_t*)context)->simulation_time;
++}
++
++/* Example deterministic PRNG, not for cryptographic use. */
++static uint32_t next_random(void* context, const void* parameters)
++{
++    (void)parameters;
++    agent_t* agent = context;
++    /* A full-period 32-bit LCG. Each agent owns its seed. */
++    agent->rng = agent->rng * UINT32_C(1664525) + UINT32_C(1013904223);
++    return agent->rng;
++}
++
++static const breeze_std_predicate_t animation = {
++    .predicate = animation_finished,
++};
++static const breeze_std_predicate_t obstruction = {
++    .predicate = door_blocked,
++};
++static const breeze_std_wait_time_t pause = {
++    .duration = 0.5,
++    .clock = simulation_time,
++};
++static const breeze_std_random_wait_time_t random_pause = {
++    .minimum = 1.0,
++    .maximum = 3.0,
++    .clock = simulation_time,
++    .random = next_random,
++};
++static const breeze_std_random_chance_t chance = {
++    .probability = 0.25,
++    .random = next_random,
++};
++
++static bool append_behavior(breeze_builder_t* builder)
++{
++    return breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY) &&
++        breeze_builder_wait_until(builder, &animation) &&
++        breeze_builder_wait_time(builder, &pause) &&
++        breeze_builder_succeeder(builder) &&
++        breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY) &&
++        breeze_builder_random_chance(builder, &chance) &&
++        breeze_builder_random_wait_time(builder, &random_pause) &&
++        breeze_builder_end(builder) &&
++        breeze_builder_end(builder) &&
++        breeze_builder_wait_while(builder, &obstruction) &&
++        breeze_builder_end(builder);
++}
++```
++
++The application updates `agent_t.simulation_time` from its own simulation clock
++before ticking the instance. Initialize each agent's RNG seed deliberately.
++The example waits for animation completion, pauses, optionally waits a random
++interval with probability 0.25, and then waits for an obstruction to clear.
++Succeeder turns a failed chance into a successful skip, while preserving RUNNING.
+diff --git a/include/breeze_std.h b/include/breeze_std.h
+new file mode 100644
+index 0000000..7e88659
+--- /dev/null
++++ b/include/breeze_std.h
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_STD_H
++#define BREEZE_STD_H
++
++#include "breeze.h"
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Providers receive the instance context and borrowed provider parameters.
++ * Time is finite, nonnegative, nondecreasing simulation seconds. */
++typedef double (*breeze_std_clock_fn)(void* context, const void* parameters);
++typedef uint32_t (*breeze_std_random_fn)(void* context, const void* parameters);
++
++typedef struct {
++    breeze_condition_fn predicate;
++    const void* parameters;
++} breeze_std_predicate_t;
++
++typedef struct {
++    double probability;
++    breeze_std_random_fn random;
++    const void* parameters;
++} breeze_std_random_chance_t;
++
++typedef struct {
++    double duration;
++    breeze_std_clock_fn clock;
++    const void* parameters;
++} breeze_std_wait_time_t;
++
++typedef struct {
++    double minimum;
++    double maximum;
++    breeze_std_clock_fn clock;
++    const void* clock_parameters;
++    breeze_std_random_fn random;
++    const void* random_parameters;
++} breeze_std_random_wait_time_t;
++
++/* Configurations and nested parameter objects are borrowed, immutable, and
++ * must outlive the builder's use and every finalized tree that references them.
++ * Invalid configurations set the builder's sticky INVALID_ARGUMENT error.
++ * No provider is invoked during construction, cancellation or destruction. */
++bool breeze_builder_wait_until(breeze_builder_t* builder, const breeze_std_predicate_t* config);
++bool breeze_builder_wait_while(breeze_builder_t* builder, const breeze_std_predicate_t* config);
++/* A fresh draw per evaluation, except probabilities 0 and 1 (no draw). */
++bool breeze_builder_random_chance(breeze_builder_t* builder, const breeze_std_random_chance_t* config);
++/* A fresh interval starts on the first tick of each activation. Zero duration
++ * succeeds on that tick. Time advances even between instance ticks. An invalid
++ * or backwards clock sample fails the action (ordinary BREEZE_FAILURE). */
++bool breeze_builder_wait_time(breeze_builder_t* builder, const breeze_std_wait_time_t* config);
++/* One draw per activation, except equal bounds (no draw). The duration is
++ * sampled using u = random / 2^32, interpolated between the bounds. */
++bool breeze_builder_random_wait_time(breeze_builder_t* builder, const breeze_std_random_wait_time_t* config);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* BREEZE_STD_H */
+diff --git a/src/builder.c b/src/builder.c
+index f1d4c7f..3fbd8f5 100644
+--- a/src/builder.c
++++ b/src/builder.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "tree.h"
++#include "builder.h"
+ 
+ #include <stdlib.h>
+ 
+@@ -18,7 +19,7 @@ struct breeze_builder {
+     breeze_error_t error;
+ };
+ 
+-static bool fail(breeze_builder_t* builder, breeze_error_t error)
++bool breeze_builder_fail(breeze_builder_t* builder, breeze_error_t error)
+ {
+     if (builder && builder->error == BREEZE_ERROR_NONE) {
+         builder->error = error;
+@@ -41,7 +42,7 @@ static bool reserve_node(breeze_builder_t* builder)
+     }
+ 
+     if (builder->count >= limit) {
+-        return fail(builder, BREEZE_ERROR_OVERFLOW);
++        return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+     }
+ 
+     if (builder->count < builder->capacity) {
+@@ -61,7 +62,7 @@ static bool reserve_node(breeze_builder_t* builder)
+     breeze_node_t* nodes = realloc(builder->nodes, capacity * sizeof(*nodes));
+ 
+     if (!nodes) {
+-        return fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
++        return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+     }
+ 
+     builder->nodes = nodes;
+@@ -76,11 +77,11 @@ static bool append(breeze_builder_t* builder, breeze_node_t node, bool open)
+     }
+ 
+     if (builder->depth >= BREEZE_MAX_TREE_DEPTH) {
+-        return fail(builder, BREEZE_ERROR_DEPTH_LIMIT);
++        return breeze_builder_fail(builder, BREEZE_ERROR_DEPTH_LIMIT);
+     }
+ 
+     if (builder->depth == 0 && builder->count != 0) {
+-        return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+     }
+ 
+     if (builder->depth != 0) {
+@@ -88,7 +89,7 @@ static bool append(breeze_builder_t* builder, breeze_node_t node, bool open)
+ 
+         if (breeze_node_is_decorator(builder->nodes[parent->index].type) &&
+             parent->child_count != 0) {
+-            return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
++            return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+         }
+     }
+ 
+@@ -159,7 +160,7 @@ static bool append_leaf(breeze_builder_t* builder, breeze_node_t node)
+     const breeze_error_t error = breeze_tree_validate(&node, 1);
+ 
+     if (error != BREEZE_ERROR_NONE) {
+-        return fail(builder, error);
++        return breeze_builder_fail(builder, error);
+     }
+ 
+     return append(builder, node, false);
+@@ -172,7 +173,7 @@ bool breeze_builder_action(breeze_builder_t* builder, const breeze_action_desc_t
+     }
+ 
+     if (!desc) {
+-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+     }
+ 
+     return append_leaf(builder, (breeze_node_t) {
+@@ -193,7 +194,7 @@ bool breeze_builder_condition(breeze_builder_t* builder, breeze_condition_fn cal
+ static bool composite(breeze_builder_t* builder, breeze_node_type_t type, breeze_composite_policy_t policy)
+ {
+     if (policy != BREEZE_COMPOSITE_REACTIVE && policy != BREEZE_COMPOSITE_MEMORY) {
+-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+     }
+ 
+     return append(builder, (breeze_node_t) {
+@@ -215,7 +216,7 @@ bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_
+ bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy)
+ {
+     if (policy != BREEZE_PARALLEL_ALL && policy != BREEZE_PARALLEL_ANY) {
+-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+     }
+ 
+     return append(builder, (breeze_node_t) {
+@@ -242,7 +243,7 @@ bool breeze_builder_failer(breeze_builder_t* builder)
+ static bool repetition(breeze_builder_t* builder, breeze_node_type_t type, size_t limit)
+ {
+     if (limit == 0) {
+-        return fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+     }
+ 
+     return append(builder, (breeze_node_t) {
+@@ -268,13 +269,13 @@ bool breeze_builder_end(breeze_builder_t* builder)
+     }
+ 
+     if (builder->depth == 0) {
+-        return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+     }
+ 
+     const builder_frame_t* frame = &builder->frames[builder->depth - 1u];
+ 
+     if (frame->child_count == 0) {
+-        return fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+     }
+ 
+     builder->nodes[frame->index].subtree_end = (breeze_node_index_t)builder->count;
+@@ -289,7 +290,7 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
+     }
+ 
+     if (builder->depth != 0 || builder->count == 0) {
+-        fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
++        breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+         return NULL;
+     }
+ 
+@@ -297,7 +298,7 @@ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
+     const breeze_error_t error = breeze_tree_create(builder->nodes, builder->count, &tree);
+ 
+     if (error != BREEZE_ERROR_NONE) {
+-        fail(builder, error);
++        breeze_builder_fail(builder, error);
+         return NULL;
+     }
+ 
+diff --git a/src/builder.h b/src/builder.h
+new file mode 100644
+index 0000000..8a7bb52
+--- /dev/null
++++ b/src/builder.h
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_BUILDER_H
++#define BREEZE_BUILDER_H
++
++#include "breeze.h"
++
++bool breeze_builder_fail(breeze_builder_t* builder, breeze_error_t error);
++
++#endif /* BREEZE_BUILDER_H */
+diff --git a/src/std.c b/src/std.c
+new file mode 100644
+index 0000000..a70977a
+--- /dev/null
++++ b/src/std.c
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_std.h"
++#include "builder.h"
++
++#include <math.h>
++
++typedef struct {
++    double started;
++    double previous;
++    double duration;
++    bool initialized;
++} wait_state_t;
++
++static bool valid_number(double value)
++{
++    return isfinite(value) && value >= 0.0;
++}
++
++static double unit_random(breeze_std_random_fn random, void* context, const void* parameters)
++{
++    return (double)random(context, parameters) * 0x1p-32;
++}
++
++static breeze_status_t wait_until(void* context, const void* parameters, void* state)
++{
++    (void)state;
++    const breeze_std_predicate_t* config = parameters;
++    return config->predicate(context, config->parameters) ? BREEZE_SUCCESS : BREEZE_RUNNING;
++}
++
++static breeze_status_t wait_while(void* context, const void* parameters, void* state)
++{
++    (void)state;
++    const breeze_std_predicate_t* config = parameters;
++    return config->predicate(context, config->parameters) ? BREEZE_RUNNING : BREEZE_SUCCESS;
++}
++
++static bool random_chance(void* context, const void* parameters)
++{
++    const breeze_std_random_chance_t* config = parameters;
++    if (config->probability == 0.0) {
++        return false;
++    }
++    if (config->probability == 1.0) {
++        return true;
++    }
++    return unit_random(config->random, context, config->parameters) < config->probability;
++}
++
++static void enter_wait(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    *(wait_state_t*)state = (wait_state_t){0};
++}
++
++static breeze_status_t advance_wait(wait_state_t* state, double now)
++{
++    if (!valid_number(now) || now < state->previous) {
++        return BREEZE_FAILURE;
++    }
++    state->previous = now;
++    return now - state->started >= state->duration ? BREEZE_SUCCESS : BREEZE_RUNNING;
++}
++
++static breeze_status_t wait_time(void* context, const void* parameters, void* memory)
++{
++    const breeze_std_wait_time_t* config = parameters;
++    wait_state_t* state = memory;
++    const double now = config->clock(context, config->parameters);
++    if (!state->initialized) {
++        if (!valid_number(now)) {
++            return BREEZE_FAILURE;
++        }
++        *state = (wait_state_t){.started = now, .previous = now,
++            .duration = config->duration, .initialized = true};
++    }
++    return advance_wait(state, now);
++}
++
++static breeze_status_t random_wait_time(void* context, const void* parameters, void* memory)
++{
++    const breeze_std_random_wait_time_t* config = parameters;
++    wait_state_t* state = memory;
++    const double now = config->clock(context, config->clock_parameters);
++    if (!state->initialized) {
++        if (!valid_number(now)) {
++            return BREEZE_FAILURE;
++        }
++        double duration = config->minimum;
++        if (config->minimum != config->maximum) {
++            const double u = unit_random(config->random, context, config->random_parameters);
++            duration += (config->maximum - config->minimum) * u;
++            if (duration > config->maximum) {
++                duration = config->maximum;
++            }
++        }
++        *state = (wait_state_t){.started = now, .previous = now,
++            .duration = duration, .initialized = true};
++    }
++    return advance_wait(state, now);
++}
++
++static bool append_wait_predicate(
++    breeze_builder_t* builder,
++    const breeze_std_predicate_t* config,
++    breeze_action_tick_fn tick
++)
++{
++    if (!config || !config->predicate) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    const breeze_action_desc_t desc = {.tick = tick, .parameters = config};
++    return breeze_builder_action(builder, &desc);
++}
++
++bool breeze_builder_wait_until(breeze_builder_t* builder, const breeze_std_predicate_t* config)
++{
++    return append_wait_predicate(builder, config, wait_until);
++}
++
++bool breeze_builder_wait_while(breeze_builder_t* builder, const breeze_std_predicate_t* config)
++{
++    return append_wait_predicate(builder, config, wait_while);
++}
++
++bool breeze_builder_random_chance(breeze_builder_t* builder, const breeze_std_random_chance_t* config)
++{
++    if (!config || !config->random || !valid_number(config->probability) || config->probability > 1.0) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    return breeze_builder_condition(builder, random_chance, config);
++}
++
++static bool append_timed_wait(breeze_builder_t* builder, const void* config, breeze_action_tick_fn tick)
++{
++    const breeze_action_desc_t desc = {
++        .enter = enter_wait,
++        .tick = tick,
++        .parameters = config,
++        .state_size = sizeof(wait_state_t),
++        .state_alignment = _Alignof(wait_state_t),
++    };
++    return breeze_builder_action(builder, &desc);
++}
++
++bool breeze_builder_wait_time(breeze_builder_t* builder, const breeze_std_wait_time_t* config)
++{
++    if (!config || !config->clock || !valid_number(config->duration)) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    return append_timed_wait(builder, config, wait_time);
++}
++
++bool breeze_builder_random_wait_time(breeze_builder_t* builder, const breeze_std_random_wait_time_t* config)
++{
++    if (!config || !config->clock || !config->random || !valid_number(config->minimum) ||
++        !valid_number(config->maximum) || config->minimum > config->maximum) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    return append_timed_wait(builder, config, random_wait_time);
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1b88808..333cd4f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -33,3 +33,5 @@ breeze_add_test(test_parallel test_parallel.c)
+ breeze_add_test(test_decorators test_decorators.c)
+ 
+ breeze_add_test(test_stateful_index test_stateful_index.c)
++
++breeze_add_test(test_std test_std.c)
+diff --git a/tests/test_std.c b/tests/test_std.c
+new file mode 100644
+index 0000000..24b9aac
+--- /dev/null
++++ b/tests/test_std.c
+@@ -0,0 +1,387 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_std.h"
++#include "unity.h"
++
++#include <math.h>
++
++typedef struct {
++    bool gate;
++    double time;
++    uint32_t draw;
++    unsigned draws;
++    unsigned clock_reads;
++    unsigned predicates;
++} fixture_t;
++
++static fixture_t a, b;
++static breeze_builder_t* builder;
++static breeze_tree_t* tree;
++static breeze_instance_t* first;
++static breeze_instance_t* second;
++
++static bool predicate(void* context, const void* parameters)
++{
++    fixture_t* f = context;
++    ++f->predicates;
++    return f->gate == *(const bool*)parameters;
++}
++
++static double clock_seconds(void* context, const void* parameters)
++{
++    (void)parameters;
++    fixture_t* f = context;
++    ++f->clock_reads;
++    return f->time;
++}
++
++static uint32_t random_u32(void* context, const void* parameters)
++{
++    (void)parameters;
++    fixture_t* f = context;
++    ++f->draws;
++    return f->draw;
++}
++
++void setUp(void)
++{
++    a = (fixture_t){0};
++    b = (fixture_t){0};
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    tree = NULL;
++    first = NULL;
++    second = NULL;
++}
++
++void tearDown(void)
++{
++    breeze_instance_destroy(second);
++    breeze_instance_destroy(first);
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
++static void build(void)
++{
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    breeze_builder_destroy(builder);
++    builder = NULL;
++    first = breeze_instance_create(tree, &a);
++    second = breeze_instance_create(tree, &b);
++    TEST_ASSERT_NOT_NULL(first);
++    TEST_ASSERT_NOT_NULL(second);
++}
++
++static void expect(breeze_instance_t* instance, breeze_status_t expected)
++{
++    breeze_status_t result = BREEZE_FAILURE;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &result));
++    TEST_ASSERT_EQUAL_INT(expected, result);
++}
++
++static const bool yes = true;
++static const breeze_std_predicate_t gate = {.predicate = predicate, .parameters = &yes};
++static const breeze_std_wait_time_t wait_two = {.duration = 2.0, .clock = clock_seconds};
++static const breeze_std_random_wait_time_t wait_random = {
++    .minimum = 2.0, .maximum = 6.0, .clock = clock_seconds, .random = random_u32,
++};
++static const breeze_std_random_chance_t half = {.probability = 0.5, .random = random_u32};
++
++static void test_wait_until(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_wait_until(builder, &gate));
++    build();
++    expect(first, BREEZE_RUNNING);
++    expect(first, BREEZE_RUNNING);
++    a.gate = true;
++    expect(first, BREEZE_SUCCESS);
++    expect(second, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT(3, a.predicates);
++    TEST_ASSERT_EQUAL_UINT(1, b.predicates);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(second));
++    TEST_ASSERT_EQUAL_UINT(1, b.predicates);
++    b.gate = true;
++    expect(second, BREEZE_SUCCESS);
++}
++
++static void test_wait_while(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_wait_while(builder, &gate));
++    build();
++    a.gate = true;
++    expect(first, BREEZE_RUNNING);
++    a.gate = false;
++    expect(first, BREEZE_SUCCESS);
++    expect(second, BREEZE_SUCCESS);
++    a.gate = true;
++    expect(first, BREEZE_RUNNING);
++}
++
++static void test_random_chance(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_random_chance(builder, &half));
++    build();
++    TEST_ASSERT_EQUAL_UINT(0, breeze_tree_get_instance_memory_size(tree));
++    a.draw = UINT32_C(2147483647);
++    expect(first, BREEZE_SUCCESS);
++    a.draw = UINT32_C(2147483648);
++    expect(first, BREEZE_FAILURE);
++    a.draw = UINT32_MAX;
++    expect(first, BREEZE_FAILURE);
++    expect(second, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(3, a.draws);
++    TEST_ASSERT_EQUAL_UINT(1, b.draws);
++}
++
++static void test_probability_endpoints(void)
++{
++    static const breeze_std_random_chance_t never = {.probability = 0, .random = random_u32};
++    static const breeze_std_random_chance_t always = {.probability = 1, .random = random_u32};
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    TEST_ASSERT_TRUE(breeze_builder_random_chance(builder, &never));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    TEST_ASSERT_TRUE(breeze_builder_random_chance(builder, &always));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    a.draw = UINT32_MAX;
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(0, a.draws);
++}
++
++static void test_wait_time(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &wait_two));
++    build();
++    a.time = 10;
++    expect(first, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT(1, a.clock_reads);
++    a.time = 11.99;
++    expect(first, BREEZE_RUNNING);
++    b.time = 100;
++    expect(second, BREEZE_RUNNING);
++    a.time = 12;
++    expect(first, BREEZE_SUCCESS);
++    expect(first, BREEZE_RUNNING);
++    b.time = 105;
++    expect(second, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(first));
++    TEST_ASSERT_EQUAL_UINT(4, a.clock_reads);
++    a.time = 100;
++    expect(first, BREEZE_RUNNING);
++    a.time = 102;
++    expect(first, BREEZE_SUCCESS);
++}
++
++static void test_zero_and_invalid_clock(void)
++{
++    static const breeze_std_wait_time_t zero = {.duration = 0, .clock = clock_seconds};
++    TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &zero));
++    build();
++    expect(first, BREEZE_SUCCESS);
++    a.time = NAN;
++    expect(first, BREEZE_FAILURE);
++    a.time = INFINITY;
++    expect(first, BREEZE_FAILURE);
++    a.time = -1;
++    expect(first, BREEZE_FAILURE);
++    a.time = 1;
++    expect(first, BREEZE_SUCCESS);
++}
++
++static void test_backwards_clock(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &wait_two));
++    build();
++    a.time = 10;
++    expect(first, BREEZE_RUNNING);
++    a.time = 11;
++    expect(first, BREEZE_RUNNING);
++    a.time = 10.5;
++    expect(first, BREEZE_FAILURE);
++    expect(first, BREEZE_RUNNING);
++    a.time = 12.5;
++    expect(first, BREEZE_SUCCESS);
++}
++
++static void test_random_wait(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &wait_random));
++    build();
++    a.draw = UINT32_C(2147483648); /* four seconds */
++    expect(first, BREEZE_RUNNING);
++    a.draw = 0;
++    a.time = 3;
++    expect(first, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT(1, a.draws);
++    a.time = 4;
++    expect(first, BREEZE_SUCCESS);
++    expect(first, BREEZE_RUNNING); /* new duration: two seconds */
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++    a.time = 6;
++    expect(first, BREEZE_SUCCESS);
++    b.draw = UINT32_MAX;
++    expect(second, BREEZE_RUNNING);
++    b.time = 5;
++    expect(second, BREEZE_RUNNING);
++    b.time = 6;
++    expect(second, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(1, b.draws);
++}
++
++static void test_random_wait_abort(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &wait_random));
++    build();
++    a.draw = UINT32_MAX;
++    expect(first, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(first));
++    TEST_ASSERT_EQUAL_UINT(1, a.draws);
++    TEST_ASSERT_EQUAL_UINT(1, a.clock_reads);
++    a.time = 100;
++    a.draw = 0;
++    expect(first, BREEZE_RUNNING);
++    a.time = 102;
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++}
++
++static void test_equal_random_bounds(void)
++{
++    static const breeze_std_random_wait_time_t fixed = {
++        .minimum = 2, .maximum = 2, .clock = clock_seconds, .random = random_u32,
++    };
++    TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &fixed));
++    build();
++    expect(first, BREEZE_RUNNING);
++    a.time = 2;
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(0, a.draws);
++}
++
++static void test_reactive_preemption(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_selector(builder, BREEZE_COMPOSITE_REACTIVE));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, predicate, &yes));
++    TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &wait_random));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    expect(first, BREEZE_RUNNING);
++    a.time = 1;
++    a.gate = true;
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(1, a.draws);
++    a.time = 100;
++    a.gate = false;
++    expect(first, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++    a.time = 102;
++    expect(first, BREEZE_SUCCESS);
++}
++
++static void test_random_wait_invalid_clock(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &wait_random));
++    build();
++    a.time = NAN;
++    expect(first, BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT(0, a.draws);
++    a.time = 10;
++    expect(first, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT(1, a.draws);
++    a.time = INFINITY;
++    expect(first, BREEZE_FAILURE);
++    a.time = 20;
++    expect(first, BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++    breeze_instance_destroy(first);
++    first = NULL;
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++    TEST_ASSERT_EQUAL_UINT(4, a.clock_reads);
++}
++
++static void test_memory_chance_once(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_random_chance(builder, &half));
++    TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &wait_two));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build();
++    TEST_ASSERT_EQUAL_UINT(0, a.draws);
++    TEST_ASSERT_EQUAL_UINT(0, a.clock_reads);
++    expect(first, BREEZE_RUNNING);
++    a.draw = UINT32_MAX;
++    a.time = 1;
++    expect(first, BREEZE_RUNNING);
++    a.time = 2;
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(1, a.draws);
++    expect(first, BREEZE_FAILURE);
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++}
++
++static void test_zero_random_duration(void)
++{
++    static const breeze_std_random_wait_time_t range = {
++        .minimum = 0, .maximum = 5, .clock = clock_seconds, .random = random_u32,
++    };
++    TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &range));
++    build();
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(1, a.draws);
++    a.draw = UINT32_C(2147483648);
++    expect(first, BREEZE_RUNNING);
++    a.time = 2.5;
++    expect(first, BREEZE_SUCCESS);
++    TEST_ASSERT_EQUAL_UINT(2, a.draws);
++}
++
++static void test_invalid_configuration(void)
++{
++    const breeze_std_random_chance_t bad_chance = {.probability = NAN, .random = random_u32};
++    const breeze_std_random_wait_time_t bad_range = {
++        .minimum = 4, .maximum = 2, .clock = clock_seconds, .random = random_u32,
++    };
++    const breeze_std_wait_time_t bad_time = {.duration = INFINITY, .clock = clock_seconds};
++    const breeze_std_predicate_t bad_predicate = {0};
++    TEST_ASSERT_FALSE(breeze_builder_wait_until(builder, &bad_predicate));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    TEST_ASSERT_FALSE(breeze_builder_wait_time(builder, &wait_two));
++    TEST_ASSERT_NULL(breeze_builder_build(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_wait_while(builder, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_random_chance(builder, &bad_chance));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_wait_time(builder, &bad_time));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_random_wait_time(builder, &bad_range));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_wait_until(builder, &gate));
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_wait_until);
++    RUN_TEST(test_wait_while);
++    RUN_TEST(test_random_chance);
++    RUN_TEST(test_probability_endpoints);
++    RUN_TEST(test_wait_time);
++    RUN_TEST(test_zero_and_invalid_clock);
++    RUN_TEST(test_backwards_clock);
++    RUN_TEST(test_random_wait);
++    RUN_TEST(test_random_wait_abort);
++    RUN_TEST(test_equal_random_bounds);
++    RUN_TEST(test_reactive_preemption);
++    RUN_TEST(test_random_wait_invalid_clock);
++    RUN_TEST(test_memory_chance_once);
++    RUN_TEST(test_zero_random_duration);
++    RUN_TEST(test_invalid_configuration);
++    return UNITY_END();
++}

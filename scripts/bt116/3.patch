@@ -1,0 +1,592 @@
+diff --git a/docs/ALLOCATION.md b/docs/ALLOCATION.md
+index 8b654a4..a5e9a55 100644
+--- a/docs/ALLOCATION.md
++++ b/docs/ALLOCATION.md
+@@ -140,3 +140,46 @@ lifecycle callbacks before releasing memory.
+ BT11.4–6: further cross-domain failure and ownership tests, arena/pool examples,
+ performance and layout acceptance. No mutable global allocator. No allocation
+ callbacks during ordinary ticking. These are future integration objectives.
++
++## Instance allocation (BT11.3)
++
++Instances have three independent storage modes:
++
++- `breeze_instance_create(tree, context)` continues to use one malloc and free.
++- `breeze_instance_create_with_allocator(tree, context, &allocator)` copies the
++  complete allocator descriptor into a fundamentally aligned allocation prefix.
++  One allocation includes prefix, instance header and state; destruction passes
++  the original pointer and exact requested size to the copied allocator. No
++  resize is needed. The allocator context must outlive destruction. An invalid
++  descriptor, layout overflow or allocation failure returns NULL.
++- `breeze_instance_init(tree, context, storage, size)` uses caller-owned storage
++  and performs no library allocation. Query required bytes and alignment via
++  `breeze_instance_get_storage_size` and `breeze_instance_get_storage_alignment`.
++  The size query returns zero for NULL or overflow; alignment returns zero for
++  NULL. Storage must be writable, aligned, nonoverlapping with live objects,
++  and have no declared type (e.g. malloc-backed storage or a pool carved from
++  such storage). A declared character array is not a portable substitute under
++  C17 effective-type rules. The storage remains stable for the instance lifetime.
++  Invalid initialization arguments do not write to storage. Extra bytes beyond
++  the required size are not used. For pool slots, round the stride up to the
++  queried alignment, checking arithmetic for overflow. Query sizes again if
++  the tree or tracing build configuration changes.
++
++All modes use `breeze_instance_destroy`: outstanding actions are cancelled,
++trace reset/exit events are delivered when enabled, and the instance lifetime
++ends. External storage is not released; its owner can then recycle or free it.
++Do not use or destroy an instance again after destruction; initialize a fresh
++instance before reusing external storage. Never initialize over a live instance.
++As before, same-instance destruction from a busy callback is ignored. Allocator
++callbacks must not reenter or destroy the object whose storage is being acquired
++or released. The tree and application context remain borrowed. Action payloads
++remain uninitialized until application code initializes them; trace sinks start
++unset in a fresh instance.
++
++The ownership tag is an unsigned char appended after the existing busy flag.
++On the tested x86-64 ABI it occupies existing padding (32-byte instance header
++without tracing, 48 bytes with tracing). Custom allocator instances have a
++separate fundamentally aligned prefix (32 bytes on this ABI). External and
++ordinary instances have no prefix. No new ownership checks occur in ticking or
++cancellation. Exact layout is ABI-dependent, and custom allocation adds prefix
++storage even if the supplied descriptor is the default adapter.
+diff --git a/include/breeze.h b/include/breeze.h
+index 6ab1987..335ce31 100644
+--- a/include/breeze.h
++++ b/include/breeze.h
+@@ -184,7 +184,29 @@ size_t breeze_tree_get_instance_memory_size(const breeze_tree_t* tree);
+  * until destruction. Returns NULL on invalid tree, size overflow or allocation
+  * failure. Custom action state is uninitialized until the application writes it. */
+ breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* context);
+-/* Aborts active actions before freeing storage. NULL is harmless.
++/* Custom allocation uses a copied descriptor. Its context must outlive the
++ * instance. NULL or incomplete descriptors are rejected. */
++breeze_instance_t* breeze_instance_create_with_allocator(
++    const breeze_tree_t* tree,
++    void* context,
++    const breeze_allocator_t* allocator
++);
++/* Required bytes and alignment for caller-owned storage; zero on invalid
++ * tree (or size overflow for the size query). Values depend on build mode. */
++size_t breeze_instance_get_storage_size(const breeze_tree_t* tree);
++size_t breeze_instance_get_storage_alignment(const breeze_tree_t* tree);
++/* Initializes suitably aligned, writable storage of at least the queried size.
++ * Storage must have no declared type (e.g. malloc or a malloc-backed pool),
++ * must not overlap live objects, and must remain stable until destruction.
++ * Invalid arguments leave storage untouched. Destroy before reusing storage. */
++breeze_instance_t* breeze_instance_init(
++    const breeze_tree_t* tree,
++    void* context,
++    void* storage,
++    size_t storage_size
++);
++/* Aborts active actions before releasing allocator-owned storage. Caller-owned
++ * storage is not freed; the instance lifetime ends on return. NULL is harmless.
+  * A call from a callback on the same busy instance is ignored. */
+ void breeze_instance_destroy(breeze_instance_t* instance);
+ /* Evaluates from the root. On error, *status is unchanged.
+diff --git a/src/instance.c b/src/instance.c
+index 0205e01..f47fa9e 100644
+--- a/src/instance.c
++++ b/src/instance.c
+@@ -77,50 +77,110 @@ static void initialize_state(breeze_instance_t* instance)
+     }
+ }
+ 
+-breeze_instance_t* breeze_instance_create(
+-    const breeze_tree_t* tree,
+-    void* context
+-)
++enum {
++    INSTANCE_DEFAULT,
++    INSTANCE_CUSTOM,
++    INSTANCE_EXTERNAL,
++};
++
++/* The prefix has fundamental alignment and a size that is a multiple of it. */
++typedef union {
++    breeze_allocator_t allocator;
++    max_align_t alignment;
++} instance_prefix_t;
++
++static inline size_t storage_offset(const breeze_tree_t* tree)
+ {
+-    if (!tree) {
+-        return NULL;
+-    }
+-
+     const size_t alignment = tree->instance_memory_alignment;
+     const size_t remainder = sizeof(breeze_instance_t) % alignment;
+-    const size_t padding = remainder ? alignment - remainder : 0;
+-
+-    if (padding > SIZE_MAX - sizeof(breeze_instance_t)) {
+-        return NULL;
+-    }
+-
+-    const size_t offset = sizeof(breeze_instance_t) + padding;
++    return sizeof(breeze_instance_t) + (remainder ? alignment - remainder : 0);
++}
+ 
+-    if (tree->instance_memory_size > SIZE_MAX - offset) {
+-        return NULL;
++size_t breeze_instance_get_storage_size(const breeze_tree_t* tree)
++{
++    if (!tree) {
++        return 0;
+     }
++    const size_t offset = storage_offset(tree);
++    return tree->instance_memory_size > SIZE_MAX - offset
++        ? 0 : offset + tree->instance_memory_size;
++}
+ 
+-    /* The trailing storage has no declared array type. Typed initialization
+-     * establishes the effective types of library-owned state objects. */
+-    unsigned char* allocation = malloc(offset + tree->instance_memory_size);
+-
+-    if (!allocation) {
+-        return NULL;
++size_t breeze_instance_get_storage_alignment(const breeze_tree_t* tree)
++{
++    if (!tree) {
++        return 0;
+     }
++    const size_t alignment = tree->instance_memory_alignment;
++    return alignment > _Alignof(breeze_instance_t)
++        ? alignment : _Alignof(breeze_instance_t);
++}
+ 
+-    breeze_instance_t* instance = (void*)allocation;
++static inline breeze_instance_t* initialize_instance(
++    const breeze_tree_t* tree,
++    void* context,
++    void* storage,
++    unsigned char ownership
++)
++{
++    unsigned char* allocation = storage;
++    breeze_instance_t* instance = storage;
+     *instance = (breeze_instance_t) {
+         .tree = tree,
+         .context = context,
+-        .memory = tree->instance_memory_size ? allocation + offset : NULL,
++        .memory = tree->instance_memory_size ? allocation + storage_offset(tree) : NULL,
+         .busy = false,
++        .ownership = ownership,
+     };
+-
+     initialize_state(instance);
+-
+     return instance;
+ }
+ 
++breeze_instance_t* breeze_instance_create(const breeze_tree_t* tree, void* context)
++{
++    const size_t size = breeze_instance_get_storage_size(tree);
++    if (!size) {
++        return NULL;
++    }
++    void* storage = malloc(size);
++    return storage ? initialize_instance(tree, context, storage, INSTANCE_DEFAULT) : NULL;
++}
++
++breeze_instance_t* breeze_instance_create_with_allocator(
++    const breeze_tree_t* tree,
++    void* context,
++    const breeze_allocator_t* allocator
++)
++{
++    const size_t size = breeze_instance_get_storage_size(tree);
++    if (!size || size > SIZE_MAX - sizeof(instance_prefix_t) ||
++        !breeze_allocator_is_valid(allocator)) {
++        return NULL;
++    }
++    const breeze_allocator_t copy = *allocator;
++    instance_prefix_t* prefix = copy.allocate(copy.context, sizeof(*prefix) + size);
++    if (!prefix) {
++        return NULL;
++    }
++    prefix->allocator = copy;
++    return initialize_instance(tree, context, prefix + 1, INSTANCE_CUSTOM);
++}
++
++breeze_instance_t* breeze_instance_init(
++    const breeze_tree_t* tree,
++    void* context,
++    void* storage,
++    size_t storage_size
++)
++{
++    const size_t size = breeze_instance_get_storage_size(tree);
++    if (!size || !storage || storage_size < size ||
++        (uintptr_t)storage % breeze_instance_get_storage_alignment(tree) != 0) {
++        return NULL;
++    }
++    return initialize_instance(tree, context, storage, INSTANCE_EXTERNAL);
++}
++
+ void breeze_instance_destroy(breeze_instance_t* instance)
+ {
+     if (!instance || instance->busy) {
+@@ -128,7 +188,14 @@ void breeze_instance_destroy(breeze_instance_t* instance)
+     }
+ 
+     (void)breeze_instance_abort(instance);
+-    free(instance);
++    if (instance->ownership == INSTANCE_CUSTOM) {
++        instance_prefix_t* prefix = (void*)((unsigned char*)instance - sizeof(instance_prefix_t));
++        const breeze_allocator_t allocator = prefix->allocator;
++        const size_t size = sizeof(*prefix) + breeze_instance_get_storage_size(instance->tree);
++        allocator.deallocate(allocator.context, prefix, size);
++    } else if (instance->ownership == INSTANCE_DEFAULT) {
++        free(instance);
++    }
+ }
+ 
+ const breeze_tree_t* breeze_instance_get_tree(const breeze_instance_t* instance)
+diff --git a/src/instance.h b/src/instance.h
+index 6b0c1f5..749e0c7 100644
+--- a/src/instance.h
++++ b/src/instance.h
+@@ -12,6 +12,7 @@ struct breeze_instance {
+     void* context;
+     unsigned char* memory;
+     bool busy;
++    unsigned char ownership;
+ #ifdef BREEZE_ENABLE_TRACE
+     breeze_trace_fn trace_sink;
+     void* trace_context;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3ad6bb4..a4cbb6d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -64,3 +64,5 @@ breeze_add_test(test_compose_equivalence test_compose_equivalence.c)
+ breeze_add_test(test_allocator test_allocator.c)
+ 
+ breeze_add_test(test_builder_allocator test_builder_allocator.c)
++
++breeze_add_test(test_instance_allocator test_instance_allocator.c)
+diff --git a/tests/test_instance_allocator.c b/tests/test_instance_allocator.c
+new file mode 100644
+index 0000000..14385ff
+--- /dev/null
++++ b/tests/test_instance_allocator.c
+@@ -0,0 +1,320 @@
++// SPDX-License-Identifier: MIT
++#include "breeze.h"
++#include "breeze_trace.h"
++#include "instance.h"
++#include "unity.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct {
++    void* block;
++    size_t size;
++    unsigned allocations;
++    unsigned releases;
++    bool fail;
++} tracker_t;
++
++typedef struct {
++    unsigned enters;
++    unsigned ticks;
++    unsigned exits;
++    unsigned events;
++    breeze_instance_t* instance;
++} workload_t;
++
++static void* allocate(void* context, size_t size)
++{
++    tracker_t* t = context;
++    TEST_ASSERT_NULL(t->block);
++    TEST_ASSERT_TRUE(size > 0);
++    ++t->allocations;
++    if (t->fail) {
++        return NULL;
++    }
++    t->block = malloc(size);
++    TEST_ASSERT_NOT_NULL(t->block);
++    t->size = size;
++    memset(t->block, 0xa5, size);
++    return t->block;
++}
++
++static void* resize(void* context, void* pointer, size_t old_size, size_t new_size)
++{
++    (void)context;
++    (void)pointer;
++    (void)old_size;
++    (void)new_size;
++    TEST_FAIL_MESSAGE("Instance must not resize its allocation");
++    return NULL;
++}
++
++static void release(void* context, void* pointer, size_t size)
++{
++    tracker_t* t = context;
++    TEST_ASSERT_NOT_NULL(t->block);
++    TEST_ASSERT_EQUAL_PTR(t->block, pointer);
++    TEST_ASSERT_TRUE(size == t->size);
++    ++t->releases;
++    free(pointer);
++    t->block = NULL;
++}
++
++static breeze_allocator_t allocator(tracker_t* t)
++{
++    return (breeze_allocator_t){t, allocate, resize, release};
++}
++
++static void enter(void* context, const void* parameters, void* state)
++{
++    (void)parameters;
++    workload_t* w = context;
++    ++w->enters;
++    TEST_ASSERT_TRUE((uintptr_t)state % _Alignof(max_align_t) == 0);
++    *(max_align_t*)state = (max_align_t){0};
++}
++
++static breeze_status_t tick(void* context, const void* parameters, void* state)
++{
++    (void)parameters;
++    (void)state;
++    workload_t* w = context;
++    ++w->ticks;
++    return BREEZE_RUNNING;
++}
++
++static void exit_action(void* context, const void* parameters, void* state,
++                        breeze_exit_reason_t reason)
++{
++    (void)parameters;
++    (void)state;
++    workload_t* w = context;
++    TEST_ASSERT_EQUAL_INT(BREEZE_EXIT_ABORTED, reason);
++    ++w->exits;
++    /* Destruction during the cancellation callback must be ignored. */
++    breeze_instance_destroy(w->instance);
++}
++
++static void trace(const breeze_instance_t* instance, const breeze_trace_event_t* event,
++                  void* context)
++{
++    (void)instance;
++    (void)event;
++    workload_t* w = context;
++    ++w->events;
++}
++
++static bool condition(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    return true;
++}
++
++static breeze_tree_t* build(size_t state_size, size_t alignment)
++{
++    breeze_builder_t* b = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(b);
++    const breeze_action_desc_t desc = {
++        .enter = enter, .tick = tick, .exit = exit_action,
++        .state_size = state_size, .state_alignment = alignment,
++    };
++    TEST_ASSERT_TRUE(breeze_builder_action(b, &desc));
++    breeze_tree_t* tree = breeze_builder_build(b);
++    TEST_ASSERT_NOT_NULL(tree);
++    breeze_builder_destroy(b);
++    return tree;
++}
++
++void setUp(void) {}
++void tearDown(void) {}
++
++static void run(breeze_instance_t* instance, workload_t* w)
++{
++    TEST_ASSERT_NOT_NULL(instance);
++    w->instance = instance;
++    TEST_ASSERT_EQUAL_PTR(w, breeze_instance_get_context(instance));
++    if (breeze_trace_supported()) {
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_set_trace(instance, trace, w));
++    }
++    breeze_status_t status = BREEZE_FAILURE;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    TEST_ASSERT_EQUAL_UINT(1, w->enters);
++    TEST_ASSERT_EQUAL_UINT(1, w->ticks);
++    TEST_ASSERT_EQUAL_UINT(0, w->exits);
++}
++
++static void test_custom_lifecycle(void)
++{
++    breeze_tree_t* tree = build(sizeof(max_align_t), _Alignof(max_align_t));
++    tracker_t t = {0};
++    breeze_allocator_t a = allocator(&t);
++    workload_t w = {0};
++    breeze_instance_t* instance = breeze_instance_create_with_allocator(tree, &w, &a);
++    TEST_ASSERT_NOT_NULL(instance);
++    TEST_ASSERT_EQUAL_UINT(1, t.allocations);
++    TEST_ASSERT_TRUE(t.size >= breeze_instance_get_storage_size(tree) + sizeof(a));
++    TEST_ASSERT_EQUAL_PTR(tree, breeze_instance_get_tree(instance));
++    a = (breeze_allocator_t){0};
++    run(instance, &w);
++    TEST_ASSERT_EQUAL_UINT(1, t.allocations);
++    breeze_instance_destroy(instance);
++    TEST_ASSERT_EQUAL_UINT(1, w.exits);
++    TEST_ASSERT_EQUAL_UINT(1, t.releases);
++    TEST_ASSERT_NULL(t.block);
++    if (breeze_trace_supported()) {
++        TEST_ASSERT_TRUE(w.events > 0);
++    }
++    breeze_tree_destroy(tree);
++}
++
++static void test_external_storage(void)
++{
++    breeze_tree_t* tree = build(sizeof(max_align_t), _Alignof(max_align_t));
++    const size_t size = breeze_instance_get_storage_size(tree);
++    const size_t alignment = breeze_instance_get_storage_alignment(tree);
++    TEST_ASSERT_TRUE(alignment >= _Alignof(max_align_t));
++    unsigned char* storage = malloc(size + alignment);
++    TEST_ASSERT_NOT_NULL(storage);
++    memset(storage, 0xa5, size + alignment);
++    TEST_ASSERT_NULL(breeze_instance_init(tree, NULL, storage, size - 1));
++    TEST_ASSERT_NULL(breeze_instance_init(tree, NULL, storage + 1, size));
++    TEST_ASSERT_NULL(breeze_instance_init(tree, NULL, NULL, size));
++    TEST_ASSERT_NULL(breeze_instance_init(NULL, NULL, storage, size));
++    for (size_t i = 0; i < size + alignment; ++i) {
++        TEST_ASSERT_EQUAL_HEX8(0xa5, storage[i]);
++    }
++    for (unsigned i = 0; i < 2; ++i) {
++        workload_t w = {0};
++        breeze_instance_t* instance = breeze_instance_init(tree, &w, storage, size + alignment);
++        TEST_ASSERT_EQUAL_PTR(storage, instance);
++        if (breeze_trace_supported()) {
++            breeze_status_t status;
++            w.instance = instance;
++            TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++            TEST_ASSERT_EQUAL_UINT(0, w.events); /* No stale sink after reuse. */
++            TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++            w = (workload_t){0};
++        }
++        run(instance, &w);
++        breeze_instance_destroy(instance);
++        TEST_ASSERT_EQUAL_UINT(1, w.exits);
++        for (size_t j = size; j < size + alignment; ++j) {
++            TEST_ASSERT_EQUAL_HEX8(0xa5, storage[j]);
++        }
++    }
++    free(storage);
++    breeze_tree_destroy(tree);
++}
++
++static void test_pool_slots(void)
++{
++    breeze_tree_t* tree = build(sizeof(max_align_t), _Alignof(max_align_t));
++    const size_t size = breeze_instance_get_storage_size(tree);
++    const size_t alignment = breeze_instance_get_storage_alignment(tree);
++    const size_t stride = size + (alignment - size % alignment) % alignment;
++    unsigned char* pool = malloc(stride * 3);
++    TEST_ASSERT_NOT_NULL(pool);
++    memset(pool, 0xa5, stride * 3);
++    workload_t w[3] = {{0}};
++    breeze_instance_t* instances[3];
++    for (size_t i = 0; i < 3; ++i) {
++        instances[i] = breeze_instance_init(tree, &w[i], pool + i * stride, stride);
++        run(instances[i], &w[i]);
++    }
++    breeze_instance_destroy(instances[1]);
++    TEST_ASSERT_EQUAL_UINT(1, w[1].exits);
++    TEST_ASSERT_EQUAL_UINT(0, w[0].exits);
++    TEST_ASSERT_EQUAL_UINT(0, w[2].exits);
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instances[0], &status));
++    TEST_ASSERT_EQUAL_INT(BREEZE_RUNNING, status);
++    TEST_ASSERT_EQUAL_UINT(1, w[0].enters);
++    TEST_ASSERT_EQUAL_UINT(2, w[0].ticks);
++    TEST_ASSERT_EQUAL_UINT(1, w[2].ticks);
++    breeze_instance_destroy(instances[2]);
++    breeze_instance_destroy(instances[0]);
++    for (size_t i = 0; i < 3; ++i) {
++        TEST_ASSERT_EQUAL_UINT(1, w[i].exits);
++        for (size_t j = size; j < stride; ++j) {
++            TEST_ASSERT_EQUAL_HEX8(0xa5, pool[i * stride + j]);
++        }
++    }
++    free(pool);
++    breeze_tree_destroy(tree);
++}
++
++static void test_stateless_and_invalid(void)
++{
++    breeze_builder_t* b = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(b);
++    TEST_ASSERT_TRUE(breeze_builder_condition(b, condition, NULL));
++    breeze_tree_t* tree = breeze_builder_build(b);
++    TEST_ASSERT_NOT_NULL(tree);
++    breeze_builder_destroy(b);
++    tracker_t t = {0};
++    breeze_allocator_t a = allocator(&t);
++    TEST_ASSERT_EQUAL_UINT(0, breeze_instance_get_storage_size(NULL));
++    TEST_ASSERT_EQUAL_UINT(0, breeze_instance_get_storage_alignment(NULL));
++    TEST_ASSERT_NULL(breeze_instance_create_with_allocator(NULL, NULL, &a));
++    TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, NULL));
++    breeze_allocator_t invalid = a;
++    invalid.reallocate = NULL;
++    TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, &invalid));
++    TEST_ASSERT_EQUAL_UINT(0, t.allocations);
++    t.fail = true;
++    TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, &a));
++    TEST_ASSERT_EQUAL_UINT(1, t.allocations);
++    TEST_ASSERT_EQUAL_UINT(0, t.releases);
++    t.fail = false;
++    const size_t size = breeze_instance_get_storage_size(tree);
++    TEST_ASSERT_TRUE(size == sizeof(breeze_instance_t));
++    breeze_instance_t* instances[3] = {
++        breeze_instance_create(tree, NULL),
++        breeze_instance_create_with_allocator(tree, NULL, &a),
++        NULL,
++    };
++    void* storage = malloc(size);
++    TEST_ASSERT_NOT_NULL(storage);
++    instances[2] = breeze_instance_init(tree, NULL, storage, size);
++    for (size_t i = 0; i < 3; ++i) {
++        TEST_ASSERT_NOT_NULL(instances[i]);
++        breeze_status_t status;
++        TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instances[i], &status));
++        TEST_ASSERT_EQUAL_INT(BREEZE_SUCCESS, status);
++        breeze_instance_destroy(instances[i]);
++    }
++    TEST_ASSERT_EQUAL_UINT(2, t.allocations);
++    TEST_ASSERT_EQUAL_UINT(1, t.releases);
++    free(storage);
++    breeze_tree_destroy(tree);
++}
++
++static void test_size_overflow(void)
++{
++    tracker_t t = {0};
++    breeze_allocator_t a = allocator(&t);
++    breeze_tree_t* tree = build(SIZE_MAX - sizeof(breeze_action_state_t) - 1, 1);
++    TEST_ASSERT_EQUAL_UINT(0, breeze_instance_get_storage_size(tree));
++    TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, &a));
++    TEST_ASSERT_EQUAL_UINT(0, t.allocations);
++    breeze_tree_destroy(tree);
++    /* Ordinary layout fits, but adding the custom prefix overflows. */
++    tree = build(SIZE_MAX - sizeof(breeze_instance_t) - sizeof(breeze_action_state_t), 1);
++    TEST_ASSERT_TRUE(breeze_instance_get_storage_size(tree) == SIZE_MAX);
++    TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, &a));
++    TEST_ASSERT_EQUAL_UINT(0, t.allocations);
++    breeze_tree_destroy(tree);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_custom_lifecycle);
++    RUN_TEST(test_external_storage);
++    RUN_TEST(test_pool_slots);
++    RUN_TEST(test_stateless_and_invalid);
++    RUN_TEST(test_size_overflow);
++    return UNITY_END();
++}

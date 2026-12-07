@@ -1,0 +1,452 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1e90f56..e5a7a0b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,6 +47,7 @@ add_library(breeze STATIC
+     src/runtime.c
+     src/cancel.c
+     src/std.c
++    src/inspect.c
+ )
+ 
+ add_library(breeze::breeze ALIAS breeze)
+diff --git a/docs/INSPECTION.md b/docs/INSPECTION.md
+new file mode 100644
+index 0000000..be8906e
+--- /dev/null
++++ b/docs/INSPECTION.md
+@@ -0,0 +1,59 @@
++# Tree inspection (BT9.1)
++
++Include `breeze_inspect.h` and link the ordinary `breeze::breeze` target.
++Inspection is a read-only operation on a live finalized tree. Node indices are
++zero-based preorder positions, stable for that tree's lifetime, not persistent
++IDs across rebuilt definitions. The root is index zero.
++
++`breeze_tree_inspect_node(tree, index, &info)` returns an independent value
++snapshot in O(1) time, with no allocations, callbacks or instance access.
++Invalid arguments return `BREEZE_ERROR_INVALID_ARGUMENT`; the output is
++unchanged on errors. The public inspection enum is mapped explicitly from
++private node types. Only read the configuration union member corresponding to
++the returned kind: action state size/alignment, composite or parallel policy,
++count for finite repetition/tick limits, or duration for time limits. Other
++kinds have no configuration exposed. `has_state` describes local interpreter
++storage, not whether the node is currently running. Action state size describes
++application payload only, not activation flags or alignment padding.
++
++For a node at index `i`, its subtree occupies `[i, info.subtree_end)`. Its direct
++children can be visited by starting at `i + 1` and advancing to each child's
++exclusive subtree end, stopping at the parent's end. A leaf has end `i + 1`.
++For example:
++
++```c
++static breeze_error_t print_tree(const breeze_tree_t* tree, size_t index, unsigned depth)
++{
++    breeze_node_info_t info;
++    breeze_error_t error = breeze_tree_inspect_node(tree, index, &info);
++    if (error != BREEZE_ERROR_NONE) {
++        return error;
++    }
++    printf("%*s%zu: kind=%d\n", (int)(depth * 2u), "", index, (int)info.kind);
++    for (size_t child = index + 1; child < info.subtree_end;) {
++        breeze_node_info_t next;
++        error = breeze_tree_inspect_node(tree, child, &next);
++        if (error != BREEZE_ERROR_NONE) {
++            return error;
++        }
++        error = print_tree(tree, child, depth + 1u);
++        if (error != BREEZE_ERROR_NONE) {
++            return error;
++        }
++        child = next.subtree_end;
++    }
++    return BREEZE_ERROR_NONE;
++}
++```
++
++Include `<stdio.h>` for this example. The traversal is O(N), with stack depth
++bounded by the tree depth limit. No parent table or extra node metadata is
++needed. Independent readers may inspect the immutable tree concurrently while
++its lifetime is externally protected. No synchronization is provided for
++concurrent destruction.
++
++Standard behaviors are ordinary actions or conditions; their semantic names
++are not inferred from callback addresses or parameter pointers. User metadata
++will be handled separately. This API exposes neither callbacks nor parameter
++objects, mutable state pointers, current action activation, last statuses or
++historical execution information. These are separate observability concerns.
+diff --git a/include/breeze_inspect.h b/include/breeze_inspect.h
+new file mode 100644
+index 0000000..0946071
+--- /dev/null
++++ b/include/breeze_inspect.h
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: MIT
++#ifndef BREEZE_INSPECT_H
++#define BREEZE_INSPECT_H
++
++#include "breeze.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Public inspection kinds, independent of private runtime enum values. */
++typedef enum {
++    BREEZE_INSPECT_ACTION,
++    BREEZE_INSPECT_CONDITION,
++    BREEZE_INSPECT_SEQUENCE,
++    BREEZE_INSPECT_SELECTOR,
++    BREEZE_INSPECT_PARALLEL,
++    BREEZE_INSPECT_INVERTER,
++    BREEZE_INSPECT_SUCCEEDER,
++    BREEZE_INSPECT_FAILER,
++    BREEZE_INSPECT_REPEAT,
++    BREEZE_INSPECT_RETRY,
++    BREEZE_INSPECT_TIMEOUT,
++    BREEZE_INSPECT_TIMEOUT_TIME,
++    BREEZE_INSPECT_COOLDOWN,
++    BREEZE_INSPECT_COOLDOWN_TIME,
++    BREEZE_INSPECT_REPEAT_FOREVER,
++    BREEZE_INSPECT_REPEAT_UNTIL_FAILURE,
++    BREEZE_INSPECT_RETRY_UNTIL_SUCCESS,
++} breeze_inspect_kind_t;
++
++typedef struct {
++    breeze_inspect_kind_t kind;
++    /* Exclusive subtree end in preorder; may equal the tree node count. */
++    size_t subtree_end;
++    bool has_state;
++    union {
++        struct {
++            size_t state_size;
++            size_t state_alignment;
++        } action;
++        breeze_composite_policy_t composite_policy;
++        breeze_parallel_policy_t parallel_policy;
++        size_t count; /* Repeat, Retry, Timeout, Cooldown. */
++        double duration; /* TimeoutTime, CooldownTime, in seconds. */
++    } config;
++} breeze_node_info_t;
++
++/* Root index is 0. A node has children iff subtree_end > index + 1.
++ * Direct children start at index + 1; advance by each child's subtree_end
++ * until reaching the parent's subtree_end. No allocations or callbacks.
++ * On error, info is unchanged. Requires a live finalized definition. */
++breeze_error_t breeze_tree_inspect_node(
++    const breeze_tree_t* tree,
++    size_t index,
++    breeze_node_info_t* info
++);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* BREEZE_INSPECT_H */
+diff --git a/src/inspect.c b/src/inspect.c
+new file mode 100644
+index 0000000..5ef7859
+--- /dev/null
++++ b/src/inspect.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_inspect.h"
++#include "tree.h"
++
++breeze_error_t breeze_tree_inspect_node(
++    const breeze_tree_t* tree,
++    size_t index,
++    breeze_node_info_t* info
++)
++{
++    if (!tree || !info || index >= tree->node_count) {
++        return BREEZE_ERROR_INVALID_ARGUMENT;
++    }
++
++    const breeze_node_t* node = &tree->nodes[index];
++    breeze_node_info_t result = {
++        .subtree_end = node->subtree_end,
++        .has_state = node->state_offset != BREEZE_INVALID_STATE_OFFSET,
++    };
++
++    switch (node->type) {
++        case BREEZE_NODE_ACTION:
++            result.kind = BREEZE_INSPECT_ACTION;
++            result.config.action.state_size = node->data.action.desc.state_size;
++            result.config.action.state_alignment = node->data.action.desc.state_alignment;
++            break;
++        case BREEZE_NODE_CONDITION:
++            result.kind = BREEZE_INSPECT_CONDITION;
++            break;
++        case BREEZE_NODE_SEQUENCE:
++            result.kind = BREEZE_INSPECT_SEQUENCE;
++            result.config.composite_policy = node->data.composite.policy;
++            break;
++        case BREEZE_NODE_SELECTOR:
++            result.kind = BREEZE_INSPECT_SELECTOR;
++            result.config.composite_policy = node->data.composite.policy;
++            break;
++        case BREEZE_NODE_PARALLEL:
++            result.kind = BREEZE_INSPECT_PARALLEL;
++            result.config.parallel_policy = node->data.parallel.policy;
++            break;
++        case BREEZE_NODE_INVERTER:
++            result.kind = BREEZE_INSPECT_INVERTER;
++            break;
++        case BREEZE_NODE_SUCCEEDER:
++            result.kind = BREEZE_INSPECT_SUCCEEDER;
++            break;
++        case BREEZE_NODE_FAILER:
++            result.kind = BREEZE_INSPECT_FAILER;
++            break;
++        case BREEZE_NODE_REPEAT:
++            result.kind = BREEZE_INSPECT_REPEAT;
++            result.config.count = node->data.repetition_limit;
++            break;
++        case BREEZE_NODE_RETRY:
++            result.kind = BREEZE_INSPECT_RETRY;
++            result.config.count = node->data.repetition_limit;
++            break;
++        case BREEZE_NODE_TIMEOUT:
++            result.kind = BREEZE_INSPECT_TIMEOUT;
++            result.config.count = node->data.timeout_ticks;
++            break;
++        case BREEZE_NODE_TIMEOUT_TIME:
++            result.kind = BREEZE_INSPECT_TIMEOUT_TIME;
++            result.config.duration = node->data.timeout_time.duration;
++            break;
++        case BREEZE_NODE_COOLDOWN:
++            result.kind = BREEZE_INSPECT_COOLDOWN;
++            result.config.count = node->data.cooldown_ticks;
++            break;
++        case BREEZE_NODE_COOLDOWN_TIME:
++            result.kind = BREEZE_INSPECT_COOLDOWN_TIME;
++            result.config.duration = node->data.cooldown_time.duration;
++            break;
++        case BREEZE_NODE_REPEAT_FOREVER:
++            result.kind = BREEZE_INSPECT_REPEAT_FOREVER;
++            break;
++        case BREEZE_NODE_REPEAT_UNTIL_FAILURE:
++            result.kind = BREEZE_INSPECT_REPEAT_UNTIL_FAILURE;
++            break;
++        case BREEZE_NODE_RETRY_UNTIL_SUCCESS:
++            result.kind = BREEZE_INSPECT_RETRY_UNTIL_SUCCESS;
++            break;
++        default:
++            return BREEZE_ERROR_UNSUPPORTED_NODE;
++    }
++
++    *info = result;
++    return BREEZE_ERROR_NONE;
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f0a3b73..ee5fb3b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -48,3 +48,5 @@ breeze_add_test(test_timeout test_timeout.c)
+ breeze_add_test(test_cooldown test_cooldown.c)
+ 
+ breeze_add_test(test_unbounded_repetition test_unbounded_repetition.c)
++
++breeze_add_test(test_inspect test_inspect.c)
+diff --git a/tests/test_inspect.c b/tests/test_inspect.c
+new file mode 100644
+index 0000000..6510f3a
+--- /dev/null
++++ b/tests/test_inspect.c
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: MIT
++#include "breeze_inspect.h"
++#include "breeze_std.h"
++#include "unity.h"
++
++static breeze_builder_t* builder;
++static breeze_tree_t* tree;
++static unsigned calls;
++
++static bool condition(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    ++calls;
++    return true;
++}
++
++static double clock_seconds(void* context, const void* parameters)
++{
++    (void)context;
++    (void)parameters;
++    ++calls;
++    return 0.0;
++}
++
++static breeze_status_t action(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    (void)state;
++    ++calls;
++    return BREEZE_RUNNING;
++}
++
++void setUp(void)
++{
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    tree = NULL;
++    calls = 0;
++}
++
++void tearDown(void)
++{
++    breeze_tree_destroy(tree);
++    breeze_builder_destroy(builder);
++}
++
++static void leaf(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, NULL));
++}
++
++static void end(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++}
++
++static void build(void)
++{
++    tree = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(tree);
++    breeze_builder_reset(builder);
++}
++
++static breeze_node_info_t inspect(size_t index, breeze_inspect_kind_t kind, size_t end_index)
++{
++    breeze_node_info_t info;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(tree, index, &info));
++    TEST_ASSERT_EQUAL_INT(kind, info.kind);
++    TEST_ASSERT_EQUAL_UINT64(end_index, info.subtree_end);
++    return info;
++}
++
++static void test_topology_and_leaves(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_selector(builder, BREEZE_COMPOSITE_REACTIVE));
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    leaf();
++    const breeze_action_desc_t desc = {
++        .tick = action, .state_size = sizeof(double), .state_alignment = _Alignof(double),
++    };
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
++    end();
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ANY));
++    leaf();
++    leaf();
++    end();
++    end();
++    build();
++    TEST_ASSERT_EQUAL_UINT64(7, breeze_tree_get_node_count(tree));
++    breeze_node_info_t info = inspect(0, BREEZE_INSPECT_SELECTOR, 7);
++    TEST_ASSERT_EQUAL_INT(BREEZE_COMPOSITE_REACTIVE, info.config.composite_policy);
++    info = inspect(1, BREEZE_INSPECT_SEQUENCE, 4);
++    TEST_ASSERT_EQUAL_INT(BREEZE_COMPOSITE_MEMORY, info.config.composite_policy);
++    TEST_ASSERT_FALSE(inspect(2, BREEZE_INSPECT_CONDITION, 3).has_state);
++    info = inspect(3, BREEZE_INSPECT_ACTION, 4);
++    TEST_ASSERT_TRUE(info.has_state);
++    TEST_ASSERT_EQUAL_UINT64(sizeof(double), info.config.action.state_size);
++    TEST_ASSERT_EQUAL_UINT64(_Alignof(double), info.config.action.state_alignment);
++    info = inspect(4, BREEZE_INSPECT_PARALLEL, 7);
++    TEST_ASSERT_EQUAL_INT(BREEZE_PARALLEL_ANY, info.config.parallel_policy);
++    inspect(5, BREEZE_INSPECT_CONDITION, 6);
++    inspect(6, BREEZE_INSPECT_CONDITION, 7);
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++static void test_stateless_decorators(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    TEST_ASSERT_TRUE(breeze_builder_succeeder(builder));
++    TEST_ASSERT_TRUE(breeze_builder_failer(builder));
++    TEST_ASSERT_TRUE(breeze_builder_repeat_forever(builder));
++    TEST_ASSERT_TRUE(breeze_builder_repeat_until_failure(builder));
++    TEST_ASSERT_TRUE(breeze_builder_retry_until_success(builder));
++    leaf();
++    for (unsigned i = 0; i < 6; ++i) {
++        end();
++    }
++    build();
++    const breeze_inspect_kind_t kinds[] = {
++        BREEZE_INSPECT_INVERTER, BREEZE_INSPECT_SUCCEEDER, BREEZE_INSPECT_FAILER,
++        BREEZE_INSPECT_REPEAT_FOREVER, BREEZE_INSPECT_REPEAT_UNTIL_FAILURE,
++        BREEZE_INSPECT_RETRY_UNTIL_SUCCESS, BREEZE_INSPECT_CONDITION,
++    };
++    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
++        TEST_ASSERT_FALSE(inspect(i, kinds[i], 7).has_state);
++    }
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++static void test_configured_decorators(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_repeat(builder, 7));
++    TEST_ASSERT_TRUE(breeze_builder_retry(builder, 8));
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 9));
++    TEST_ASSERT_TRUE(breeze_builder_cooldown(builder, 10));
++    TEST_ASSERT_TRUE(breeze_builder_timeout_time(builder, 1.5, clock_seconds, NULL));
++    TEST_ASSERT_TRUE(breeze_builder_cooldown_time(builder, 2.5, clock_seconds, NULL));
++    leaf();
++    for (unsigned i = 0; i < 6; ++i) {
++        end();
++    }
++    build();
++    const breeze_inspect_kind_t kinds[] = {
++        BREEZE_INSPECT_REPEAT, BREEZE_INSPECT_RETRY, BREEZE_INSPECT_TIMEOUT,
++        BREEZE_INSPECT_COOLDOWN, BREEZE_INSPECT_TIMEOUT_TIME, BREEZE_INSPECT_COOLDOWN_TIME,
++    };
++    for (size_t i = 0; i < 6; ++i) {
++        const breeze_node_info_t info = inspect(i, kinds[i], 7);
++        TEST_ASSERT_TRUE(info.has_state);
++        if (i < 4) {
++            TEST_ASSERT_EQUAL_UINT64(i + 7, info.config.count);
++        } else {
++            TEST_ASSERT_TRUE(info.config.duration == (i == 4 ? 1.5 : 2.5));
++        }
++    }
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++static void test_invalid_arguments(void)
++{
++    leaf();
++    build();
++    breeze_node_info_t info = {.kind = BREEZE_INSPECT_ACTION, .subtree_end = 42, .has_state = true};
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_tree_inspect_node(NULL, 0, &info));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_tree_inspect_node(tree, 1, &info));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_tree_inspect_node(tree, (size_t)-1, &info));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_tree_inspect_node(tree, 0, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_INSPECT_ACTION, info.kind);
++    TEST_ASSERT_EQUAL_UINT64(42, info.subtree_end);
++    TEST_ASSERT_TRUE(info.has_state);
++}
++
++static void test_standard_behavior_is_action(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_wait_until(builder, &(breeze_std_predicate_t){.predicate = condition}));
++    build();
++    const breeze_node_info_t info = inspect(0, BREEZE_INSPECT_ACTION, 1);
++    TEST_ASSERT_TRUE(info.has_state);
++    TEST_ASSERT_EQUAL_UINT64(0, info.config.action.state_size);
++    TEST_ASSERT_EQUAL_UINT(0, calls);
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_topology_and_leaves);
++    RUN_TEST(test_stateless_decorators);
++    RUN_TEST(test_configured_decorators);
++    RUN_TEST(test_invalid_arguments);
++    RUN_TEST(test_standard_behavior_is_action);
++    return UNITY_END();
++}

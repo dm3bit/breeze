@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "breeze_std.h"
 #include "unity.h"
+#include "state.h"
 
 #include <math.h>
 
@@ -154,6 +155,7 @@ static void test_wait_time(void)
 {
     TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &wait_two));
     build();
+    TEST_ASSERT_TRUE(breeze_tree_get_instance_memory_size(tree) == 2 * sizeof(double) + sizeof(breeze_action_state_t));
     a.time = 10;
     expect(first, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, a.clock_reads);
@@ -209,6 +211,7 @@ static void test_random_wait(void)
 {
     TEST_ASSERT_TRUE(breeze_builder_random_wait_time(builder, &wait_random));
     build();
+    TEST_ASSERT_TRUE(breeze_tree_get_instance_memory_size(tree) == 3 * sizeof(double) + sizeof(breeze_action_state_t));
     a.draw = UINT32_C(2147483648); /* four seconds */
     expect(first, BREEZE_RUNNING);
     a.draw = 0;

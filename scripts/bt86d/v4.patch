@@ -1,0 +1,43 @@
+diff --git a/src/runtime.c b/src/runtime.c
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -368,7 +368,13 @@
+     return BREEZE_ERROR_NONE;
+ }
+ 
+-static breeze_error_t tick_node(
++#if defined(__GNUC__) && !defined(__clang__)
++#define BREEZE_INLINE_DISPATCH inline __attribute__((always_inline))
++#else
++#define BREEZE_INLINE_DISPATCH inline
++#endif
++
++static BREEZE_INLINE_DISPATCH breeze_error_t tick_dispatch(
+     breeze_instance_t* instance,
+     breeze_node_index_t index,
+     breeze_status_t* status
+@@ -482,6 +488,15 @@
+     return BREEZE_ERROR_UNSUPPORTED_NODE;
+ }
+ 
++static breeze_error_t tick_node(
++    breeze_instance_t* instance,
++    breeze_node_index_t index,
++    breeze_status_t* status
++)
++{
++    return tick_dispatch(instance, index, status);
++}
++
+ breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status)
+ {
+     if (!instance || !status) {
+@@ -494,7 +509,7 @@
+ 
+     instance->busy = true;
+     breeze_status_t result;
+-    const breeze_error_t error = tick_node(instance, 0, &result);
++    const breeze_error_t error = tick_dispatch(instance, 0, &result);
+ 
+     if (error == BREEZE_ERROR_NONE) {
+         *status = result;

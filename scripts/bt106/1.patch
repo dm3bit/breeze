@@ -1,0 +1,316 @@
+diff --git a/docs/COMPOSITION.md b/docs/COMPOSITION.md
+new file mode 100644
+index 0000000..af08bf7
+--- /dev/null
++++ b/docs/COMPOSITION.md
+@@ -0,0 +1,37 @@
++# Subtree composition (BT10.1)
++
++`breeze_builder_append_tree(builder, tree)` appends a finalized definition as
++one complete child of the currently open composite/decorator, or as the root
++of an empty builder. It does not consume the source or open a new frame for
++the caller to close. Ordinary builder rules and sticky errors apply.
++
++This initial increment supports sources with borrowed parameters and no node
++metadata. Sources with owned parameters (including standard helpers using
++copied parameters) or metadata fail with `BREEZE_ERROR_UNSUPPORTED_FEATURE`.
++This explicit restriction avoids dangling pointers and silent metadata loss;
++BT10.2 will extend ownership support. Borrowed callback parameters and clock
++parameters must outlive all uses of the composed definition. Source definitions
++can be destroyed immediately after a successful append, even before build.
++
++The builder replays preorder topology using normal append/end operations.
++Finalization recalculates state offsets, Parallel child counts and the
++stateful-node index. Repeated copies have independent execution state. No
++runtime subtree references, new node kinds or execution branches are added.
++The last appended node for metadata annotation is the final preorder node of
++the copied subtree, not its root.
++
++Composition takes O(N) amortized time for N source nodes; traversal stack depth
++is bounded by the tree depth limit. A failed append can leave partial builder
++contents, but the sticky error prevents building or continuing until reset.
++Reset or destroy releases all builder allocations as usual. The API does not
++promise transactional rollback. No application callbacks are invoked.
++
++```c
++breeze_builder_selector(builder, BREEZE_COMPOSITE_REACTIVE);
++breeze_builder_append_tree(builder, combat);
++breeze_builder_append_tree(builder, patrol);
++breeze_builder_end(builder);
++breeze_tree_t* tree = breeze_builder_build(builder);
++```
++
++Check all returned values (or the sticky builder error) in real applications.
+diff --git a/include/breeze.h b/include/breeze.h
+index c068713..da3e887 100644
+--- a/include/breeze.h
++++ b/include/breeze.h
+@@ -153,6 +153,12 @@ bool breeze_builder_cooldown_time(
+     breeze_clock_fn clock,
+     const void* parameters
+ );
++/* Append a closed copy of a finalized subtree as one child (or the root).
++ * Borrowed parameters retain their original lifetime requirements.
++ * This increment rejects sources with owned parameters or node metadata.
++ * The source can be destroyed after success. Errors are sticky until reset.
++ * The last appended node for annotation is the copied final preorder node. */
++bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* tree);
+ bool breeze_builder_end(breeze_builder_t* builder);
+ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder);
+ 
+diff --git a/src/builder.c b/src/builder.c
+index 23ba9fb..310d935 100644
+--- a/src/builder.c
++++ b/src/builder.c
+@@ -649,6 +649,51 @@ bool breeze_builder_end(breeze_builder_t* builder)
+     return true;
+ }
+ 
++/* Replay the validated topology through the normal builder invariants.
++ * Finalization recomputes state offsets and the stateful-node index. */
++static bool append_subtree(
++    breeze_builder_t* builder,
++    const breeze_tree_t* tree,
++    breeze_node_index_t index
++)
++{
++    breeze_node_t node = tree->nodes[index];
++    const breeze_node_index_t end = node.subtree_end;
++    const bool open = end != index + 1u;
++    if (node.type == BREEZE_NODE_ACTION) {
++        node.data.action.user_state_offset = BREEZE_INVALID_STATE_OFFSET;
++    } else if (node.type == BREEZE_NODE_PARALLEL) {
++        node.data.parallel.child_count = 0;
++    }
++    if (!append(builder, node, open)) {
++        return false;
++    }
++    if (open) {
++        for (breeze_node_index_t child = index + 1u; child < end;
++             child = tree->nodes[child].subtree_end) {
++            if (!append_subtree(builder, tree, child)) {
++                return false;
++            }
++        }
++        return breeze_builder_end(builder);
++    }
++    return true;
++}
++
++bool breeze_builder_append_tree(breeze_builder_t* builder, const breeze_tree_t* tree)
++{
++    if (!ready(builder)) {
++        return false;
++    }
++    if (!tree) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
++    }
++    if (tree->owned_parameters || tree->metadata) {
++        return breeze_builder_fail(builder, BREEZE_ERROR_UNSUPPORTED_FEATURE);
++    }
++    return append_subtree(builder, tree, 0);
++}
++
+ breeze_tree_t* breeze_builder_build(breeze_builder_t* builder)
+ {
+     if (!ready(builder)) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b73ff77..144c01e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -56,3 +56,6 @@ breeze_add_test(test_instance_inspect test_instance_inspect.c)
+ breeze_add_test(test_trace test_trace.c)
+ 
+ breeze_add_test(test_visualize test_visualize.c)
++
++breeze_add_test(test_trace_order test_trace_order.c)
++breeze_add_test(test_compose test_compose.c)
+diff --git a/tests/test_compose.c b/tests/test_compose.c
+new file mode 100644
+index 0000000..11668d9
+--- /dev/null
++++ b/tests/test_compose.c
+@@ -0,0 +1,183 @@
++// SPDX-License-Identifier: MIT
++#include "unity.h"
++#include "breeze.h"
++#include "breeze_inspect.h"
++
++static breeze_builder_t* builder;
++static breeze_tree_t* source;
++static breeze_tree_t* destination;
++static breeze_instance_t* instance;
++static int parameter = 7;
++
++static bool condition(void* context, const void* parameters)
++{
++    (void)context;
++    return *(const int*)parameters == 7;
++}
++
++static void enter(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    *(int*)state = 0;
++}
++
++static breeze_status_t tick(void* context, const void* parameters, void* state)
++{
++    (void)context;
++    (void)parameters;
++    return ++*(int*)state == 2 ? BREEZE_SUCCESS : BREEZE_RUNNING;
++}
++
++void setUp(void)
++{
++    builder = breeze_builder_create();
++    TEST_ASSERT_NOT_NULL(builder);
++    source = NULL;
++    destination = NULL;
++    instance = NULL;
++}
++
++void tearDown(void)
++{
++    breeze_instance_destroy(instance);
++    breeze_tree_destroy(destination);
++    breeze_tree_destroy(source);
++    breeze_builder_destroy(builder);
++}
++
++static void make_source(void)
++{
++    const breeze_action_desc_t desc = {
++        .enter = enter, .tick = tick,
++        .state_size = sizeof(int), .state_alignment = _Alignof(int),
++    };
++    TEST_ASSERT_TRUE(breeze_builder_sequence(builder, BREEZE_COMPOSITE_MEMORY));
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &parameter));
++    TEST_ASSERT_TRUE(breeze_builder_action(builder, &desc));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    source = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(source);
++    breeze_builder_reset(builder);
++}
++
++static void build_destination(void)
++{
++    destination = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(destination);
++    breeze_tree_destroy(source);
++    source = NULL;
++    instance = breeze_instance_create(destination, NULL);
++    TEST_ASSERT_NOT_NULL(instance);
++}
++
++static void expect_tick(breeze_status_t expected)
++{
++    breeze_status_t status;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tick(instance, &status));
++    TEST_ASSERT_EQUAL_INT(expected, status);
++}
++
++static void test_repeated_subtree(void)
++{
++    make_source();
++    TEST_ASSERT_TRUE(breeze_builder_parallel(builder, BREEZE_PARALLEL_ALL));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    breeze_tree_destroy(source);
++    source = NULL;
++    build_destination();
++    TEST_ASSERT_EQUAL_UINT(7, breeze_tree_get_node_count(destination));
++    breeze_node_info_t info;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 1, &info));
++    TEST_ASSERT_EQUAL_UINT(4, info.subtree_end);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_inspect_node(destination, 4, &info));
++    TEST_ASSERT_EQUAL_UINT(7, info.subtree_end);
++    expect_tick(BREEZE_RUNNING);
++    breeze_node_state_info_t state;
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_inspect_node(instance, 1, &state));
++    TEST_ASSERT_EQUAL_UINT(3, state.state.running_child);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_inspect_node(instance, 4, &state));
++    TEST_ASSERT_EQUAL_UINT(6, state.state.running_child);
++    expect_tick(BREEZE_SUCCESS);
++    expect_tick(BREEZE_RUNNING);
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
++    expect_tick(BREEZE_RUNNING);
++}
++
++static void test_root_and_decorator(void)
++{
++    make_source();
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    destination = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(destination);
++    TEST_ASSERT_EQUAL_UINT(breeze_tree_get_instance_memory_size(source),
++        breeze_tree_get_instance_memory_size(destination));
++    breeze_tree_destroy(destination);
++    destination = NULL;
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_timeout(builder, 1));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_TRUE(breeze_builder_end(builder));
++    build_destination();
++    expect_tick(BREEZE_FAILURE);
++}
++
++static void test_rejections_and_reset(void)
++{
++    make_source();
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, NULL));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT, breeze_builder_get_error(builder));
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE, breeze_builder_get_error(builder));
++    breeze_builder_reset(builder);
++    for (size_t i = 0; i < 127; ++i) {
++        TEST_ASSERT_TRUE(breeze_builder_inverter(builder));
++    }
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_DEPTH_LIMIT, breeze_builder_get_error(builder));
++    TEST_ASSERT_NULL(breeze_builder_build(builder));
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_append_tree(builder, source));
++    build_destination();
++    expect_tick(BREEZE_RUNNING);
++}
++
++static void test_unsupported_ownership(void)
++{
++    TEST_ASSERT_TRUE(breeze_builder_condition_copy(builder, condition, &parameter, sizeof(parameter)));
++    source = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(source);
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_FEATURE, breeze_builder_get_error(builder));
++    breeze_tree_destroy(source);
++    source = NULL;
++    breeze_builder_reset(builder);
++    TEST_ASSERT_TRUE(breeze_builder_condition(builder, condition, &parameter));
++    TEST_ASSERT_TRUE(breeze_builder_set_node_name(builder, "named"));
++    source = breeze_builder_build(builder);
++    TEST_ASSERT_NOT_NULL(source);
++    breeze_builder_reset(builder);
++    TEST_ASSERT_FALSE(breeze_builder_append_tree(builder, source));
++    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_UNSUPPORTED_FEATURE, breeze_builder_get_error(builder));
++}
++
++int main(void)
++{
++    UNITY_BEGIN();
++    RUN_TEST(test_repeated_subtree);
++    RUN_TEST(test_root_and_decorator);
++    RUN_TEST(test_rejections_and_reset);
++    RUN_TEST(test_unsupported_ownership);
++    return UNITY_END();
++}

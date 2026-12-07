@@ -53,6 +53,7 @@ typedef struct {
 
 typedef struct {
     breeze_composite_policy_t policy;
+    breeze_status_t continue_status; /* Prepared at finalization. */
 } breeze_composite_definition_t;
 
 typedef struct {
