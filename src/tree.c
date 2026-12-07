@@ -471,16 +471,6 @@ static breeze_error_t build_stateful_index(breeze_tree_t* tree)
     return BREEZE_ERROR_NONE;
 }
 
-breeze_error_t breeze_tree_create(
-    const breeze_node_t* nodes,
-    size_t node_count,
-    breeze_tree_t** result
-)
-{
-    const breeze_allocator_t allocator = breeze_allocator_default();
-    return breeze_tree_create_with_allocator(nodes, node_count, &allocator, result);
-}
-
 breeze_error_t breeze_tree_create_with_allocator(
     const breeze_node_t* nodes,
     size_t node_count,

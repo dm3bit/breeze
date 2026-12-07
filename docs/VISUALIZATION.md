@@ -69,7 +69,8 @@ uses spaces rather than requiring a Unicode-capable terminal.
 ## What the display means
 
 - The definition view reports kind, policies, limits, optional name and ID,
-  and nonzero application action-state size/alignment.
+  and nonzero application action-state size/alignment. Weighted-selector
+  edges display weights; utility selectors display their memory/reactive policy.
 - The instance view additionally reports retained action activation, composite
   cursors, Parallel caches, repetition/timeout progress and cooldown history.
 - Cached SUCCESS/FAILURE/RUNNING is a Parallel parent's retained child result,

@@ -33,14 +33,15 @@ def read_csv(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--baseline-dir', type=Path, default=Path('benchmarks/baselines'))
+    parser.add_argument('--baseline-dir', type=Path, help='optional directory of historical BT4 CSVs')
     parser.add_argument('--repeats', type=int, default=3)
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error('repeats must be positive')
     baseline = {}
-    for file in BASELINES:
-        baseline.update(read_csv(args.baseline_dir / file))
+    if args.baseline_dir is not None:
+        for file in BASELINES:
+            baseline.update(read_csv(args.baseline_dir / file))
     records = []
     problems = []
     for suite, cases in SUITES.items():

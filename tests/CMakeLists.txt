@@ -67,10 +67,8 @@ breeze_add_test(test_builder_allocator test_builder_allocator.c)
 
 breeze_add_test(test_instance_allocator test_instance_allocator.c)
 
-# Scheduler timing integration: historical periodic and production wake paths.
-breeze_add_test(test_scheduled_timing test_scheduled_timing.c
-    "${PROJECT_SOURCE_DIR}/benchmarks/bt11p5_4_dynamic.c")
-target_include_directories(test_scheduled_timing PRIVATE "${PROJECT_SOURCE_DIR}/benchmarks")
+# Scheduler timing integration uses only the production public API.
+breeze_add_test(test_scheduled_timing test_scheduled_timing.c)
 
 breeze_add_test(test_batch test_batch.c)
 

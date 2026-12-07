@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "breeze.h"
 #include "breeze_std.h"
-#include "bt11p5_4_dynamic.h"
 #include "unity.h"
 
 typedef struct {
@@ -15,9 +14,7 @@ static context_t ctx;
 static breeze_builder_t* builder;
 static breeze_tree_t* tree;
 static breeze_instance_t* instance;
-static bt54_dynamic_t schedule;
-static bool scheduled;
-static breeze_scheduler_t* wake;
+static breeze_scheduler_t* scheduler;
 
 void setUp(void)
 {
@@ -26,14 +23,13 @@ void setUp(void)
     TEST_ASSERT_NOT_NULL(builder);
     tree = NULL;
     instance = NULL;
-    scheduled = false;
+    scheduler = NULL;
 }
 
 void tearDown(void)
 {
-    if (scheduled) bt54_destroy(&schedule);
-    breeze_scheduler_destroy(wake);
-    wake = NULL;
+    breeze_scheduler_destroy(scheduler);
+    scheduler = NULL;
     breeze_instance_destroy(instance);
     breeze_tree_destroy(tree);
     breeze_builder_destroy(builder);
@@ -115,16 +111,18 @@ static void tick_at(double now, breeze_status_t expected)
 
 static void start_schedule(uint32_t period)
 {
-    const bt51_slot_t slot = {.period = period, .phase = 0};
-    TEST_ASSERT_TRUE(bt54_init(&schedule, &slot, 1));
-    scheduled = true;
+    const breeze_schedule_slot_t slot = {.period = period, .phase = 0};
+    const uint32_t periods[] = {1, 2, 30};
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_create_dynamic(
+        &slot, 1, periods, sizeof(periods) / sizeof(periods[0]), NULL, &scheduler));
 }
 
 static void collect(uint64_t frame, double now, bool expected_due, breeze_status_t expected)
 {
     size_t due = SIZE_MAX, written = SIZE_MAX;
     ctx.now = now;
-    TEST_ASSERT_TRUE(bt54_collect(&schedule, frame, &due, 1, &written));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_collect(
+        scheduler, frame, &due, 1, &written, BREEZE_SCHEDULE_ORDERED));
     TEST_ASSERT_EQUAL_UINT(expected_due ? 1u : 0u, written);
     if (expected_due) {
         TEST_ASSERT_EQUAL_UINT(0, due);
@@ -139,14 +137,14 @@ static void test_wait_irregular_and_migration(void)
     build(); start_schedule(1);
     collect(0, 10.0, true, BREEZE_RUNNING);
     collect(1, 10.125, true, BREEZE_RUNNING);
-    TEST_ASSERT_TRUE(bt54_set_period(&schedule, 0, 30));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_period(scheduler, 0, 30));
     collect(10, 10.5, false, BREEZE_RUNNING);
     collect(30, 10.875, true, BREEZE_RUNNING);
     collect(59, 11.0, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(3, ctx.samples);
     collect(60, 11.25, true, BREEZE_SUCCESS);
     TEST_ASSERT_EQUAL_UINT(4, ctx.samples);
-    TEST_ASSERT_TRUE(bt54_set_period(&schedule, 0, 1));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_period(scheduler, 0, 1));
     collect(61, 11.5, true, BREEZE_RUNNING);
     collect(62, 12.5, true, BREEZE_SUCCESS);
 }
@@ -177,7 +175,7 @@ static void test_timeout_delayed_abort(void)
     action(); TEST_ASSERT_TRUE(breeze_builder_end(builder)); build(); start_schedule(1);
     collect(0, 0.0, true, BREEZE_RUNNING);
     collect(1, 0.25, true, BREEZE_RUNNING);
-    TEST_ASSERT_TRUE(bt54_set_period(&schedule, 0, 30));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_period(scheduler, 0, 30));
     collect(29, 1.0, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(0, ctx.aborts);
     ctx.result = BREEZE_SUCCESS;
@@ -245,11 +243,11 @@ static void test_reactive_migration_and_cancel(void)
     action(); TEST_ASSERT_TRUE(breeze_builder_end(builder)); build(); start_schedule(30);
     collect(0, 0.0, true, BREEZE_RUNNING);
     collect(10, 0.125, false, BREEZE_RUNNING);
-    TEST_ASSERT_TRUE(bt54_set_period(&schedule, 0, 1));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_period(scheduler, 0, 1));
     collect(11, 0.25, true, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.enters);
     TEST_ASSERT_EQUAL_UINT(2, ctx.ticks);
-    TEST_ASSERT_TRUE(bt54_set_period(&schedule, 0, 30));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_period(scheduler, 0, 30));
     ctx.gate = false;
     collect(12, 0.375, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(2, ctx.conditions);
@@ -276,33 +274,23 @@ static void test_skipped_deadlines_one_tick(void)
     TEST_ASSERT_EQUAL_UINT(1, ctx.aborts);
 }
 
-static void wake_collect(uint64_t frame, double now, bool expected_due, breeze_status_t status)
-{
-    size_t due = SIZE_MAX, written = SIZE_MAX;
-    ctx.now = now;
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_collect(wake, frame, &due, 1, &written, BREEZE_SCHEDULE_ORDERED));
-    TEST_ASSERT_EQUAL_UINT(expected_due ? 1u : 0u, written);
-    if (expected_due) { TEST_ASSERT_EQUAL_UINT(0, due); tick_at(now, status); }
-}
-
 static void test_sleep_running_action(void)
 {
     action(); build();
-    const breeze_schedule_slot_t slot = {1, 0};
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_create_dynamic(&slot, 1, &slot.period, 1, NULL, &wake));
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_enable_wake(wake));
-    wake_collect(0, 0, true, BREEZE_RUNNING);
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(wake, 0, false));
-    wake_collect(10, 1, false, BREEZE_RUNNING);
+    start_schedule(1);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_enable_wake(scheduler));
+    collect(0, 0, true, BREEZE_RUNNING);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(scheduler, 0, false));
+    collect(10, 1, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(0, ctx.aborts);
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(wake, 0));
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(wake, 0));
-    wake_collect(11, 2, true, BREEZE_RUNNING);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(scheduler, 0));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(scheduler, 0));
+    collect(11, 2, true, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.enters);
     TEST_ASSERT_EQUAL_UINT(2, ctx.ticks);
-    wake_collect(12, 3, false, BREEZE_RUNNING);
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(wake, 0, true));
-    wake_collect(13, 4, true, BREEZE_RUNNING);
+    collect(12, 3, false, BREEZE_RUNNING);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(scheduler, 0, true));
+    collect(13, 4, true, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.enters);
     TEST_ASSERT_EQUAL_UINT(3, ctx.ticks);
     TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_instance_abort(instance));
@@ -315,16 +303,16 @@ static void test_sleep_wait_time(void)
     TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &config));
     build();
     const breeze_schedule_slot_t slot = {30, 0};
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_create_dynamic(&slot, 1, &slot.period, 1, NULL, &wake));
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_enable_wake(wake));
-    wake_collect(0, 0, true, BREEZE_RUNNING);
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(wake, 0, false));
-    wake_collect(30, 1, false, BREEZE_RUNNING);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_create_dynamic(&slot, 1, &slot.period, 1, NULL, &scheduler));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_enable_wake(scheduler));
+    collect(0, 0, true, BREEZE_RUNNING);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(scheduler, 0, false));
+    collect(30, 1, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.samples);
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(wake, 0));
-    wake_collect(31, 1.25, true, BREEZE_SUCCESS);
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(scheduler, 0));
+    collect(31, 1.25, true, BREEZE_SUCCESS);
     TEST_ASSERT_EQUAL_UINT(2, ctx.samples);
-    wake_collect(60, 2, false, BREEZE_RUNNING);
+    collect(60, 2, false, BREEZE_RUNNING);
 }
 
 int main(void)

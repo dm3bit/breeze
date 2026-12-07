@@ -1,6 +1,0 @@
-{
-  "benchmarks/bt11p3a_storage.c": "bfd5621e1d93e13b7eac17f326dd7ad705253eaaa95fb041239671ad733d04f1",
-  "benchmarks/bt11p3a_storage.h": "9c8de34dd65c09af181bd483b08a1f2a5d469b52a5c8cfde2d8053318fe9dd91",
-  "benchmarks/bt11p3a_check.c": "89711197e5961f2b2739326820ffb8875bac6c95eccf6397f59d871af3308dad",
-  "benchmarks/bench_population_a.c": "32ff607d8022cbf0695851f9f90f020c73e9184ed24db82262aaee7bfc86ad64"
-}

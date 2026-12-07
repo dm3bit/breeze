@@ -51,13 +51,8 @@ static inline breeze_tree_t* make_archetype(breeze_tree_t* const parts[5], unsig
     require(breeze_builder_selector(b, BREEZE_COMPOSITE_REACTIVE));
     require(breeze_builder_set_node_name(b, mask == 31u ? "GuardAI" : mask == 18u ? "Berserker" : "Scout"));
     for (size_t i = 0; i < 5; ++i) if (mask & (1u << i)) {
-#ifdef BT106_COMPOSITION
         if (composed) require(breeze_builder_append_tree(b, parts[i]));
         else
-#else
-        (void)parts;
-        require(!composed);
-#endif
         branches[i](b, true);
     }
     require(breeze_builder_end(b));

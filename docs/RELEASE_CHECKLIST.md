@@ -1,14 +1,30 @@
-# 0.1.0 release checklist
+# Release checklist
 
-Candidate: V3 (stateful index, dense subtree fast path, isolated cancellation). Version 0.1.0 already exists in CMake and the public header. Do not tag until the outstanding gates are resolved.
+The production library after BT12 is the integration candidate. The current
+version is 0.1.0 in CMake and the public header; do not imply a published stable
+API or change the version without a release decision.
 
-- [x] Select V3 after BT7.4d.3; all 188 historical CTest executions across four variants and two compilers passed.
-- [ ] Confirm BT7.5a on the actual release checkout: Debug/Release, ASan/UBSan, strict warnings, LTO, library-only and external consumer on GCC and Clang. Record toolchain limitations explicitly. Allocation-failure injection, especially the mixed index allocation, remains outstanding unless separately verified.
-- [ ] Execute `scripts/run_release_baseline.sh` for GCC and Clang, review process failures and noisy results. Include Parallel population throughput and document remaining regressions. Do not silently discard noisy samples.
-- [ ] Review `docs/API.md` and public header; check ownership, alignment, reentry, errors and synchronization contracts. Verify examples.
-- [ ] Merge `README.release.md` into README.md after reviewing existing repository content; retain attribution and existing project-specific instructions. Confirm existing MIT LICENSE and copyright holder/year; do not invent attribution. Keep third-party license notices and submodule metadata.
-- [ ] Review git status, ignore build directories, benchmark-results and Python caches, preserve intentional benchmark baseline data and development scripts. Do not commit generated builds, result archives, private paths or credentials.
-- [ ] Test fresh recursive clone, standalone library build, `add_subdirectory` consumer and examples. Installed-package/find_package support is not implemented by the current CMake configuration; do not advertise it.
-- [ ] Review release notes and commit. Once all gates are resolved, tag `v0.1.0` (if unused) and publish manually. No tag or remote publication is performed by this package.
+- [ ] Review the current public headers, API documentation and examples.
+- [ ] Run Debug/Release with strict warnings on GCC and Clang, ASan/UBSan,
+  trace-enabled/disabled builds and supported LTO configurations.
+- [ ] Run library-only and external `add_subdirectory` consumer builds from a
+  fresh checkout. Test a fresh recursive clone and preserve third-party notices.
+- [ ] Verify relevant production regressions against the accepted BT12 checkpoint;
+  see PERFORMANCE.md. Record machine conditions and unresolved limitations.
+- [ ] Verify the public build on supported target platforms. Linux-only benchmark
+  runners do not establish Windows/macOS validation.
+- [ ] Review git status and ignore build directories, benchmark-results, caches,
+  generated result archives and private machine data. Keep intentional source
+  fixtures and development dependencies; no generated binaries.
+- [ ] Review license and attribution, prepare release notes, commit and tag when
+  release gates are satisfied. Installation/package-discovery support is not
+  implemented; do not advertise `find_package` integration.
 
-Release notes draft: Initial standalone C17 release; shared immutable tree definitions, independent instance state, action lifecycle callbacks, memory/reactive composites, cooperative Parallel ALL/ANY, decorators, deterministic cancellation and allocation-free library ticking. Includes Unity tests, ubench suites and guard simulation. Known limits: depth 128, fundamental alignment only, no thread scheduler or custom allocator. Performance estimates and remaining GCC Parallel trade-off are in PERFORMANCE.md.
+Current feature scope: shared immutable C17 trees; independent instance state;
+priority, random, weighted and utility selection; cooperative Parallel;
+decorators and standard behaviors; cancellation; owned parameters and subtree
+composition; custom allocators and external storage; batches and periodic
+scheduling with sleep/wake; optional tracing, inspection and visualization.
+Known limits include depth 128, fundamental alignment only, caller-managed
+threads/synchronization and application-owned event discovery. No automatic
+serialization, asynchronous action executor or engine integration is promised.

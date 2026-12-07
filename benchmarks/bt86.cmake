@@ -1,8 +1,0 @@
-foreach(target bench_std bench_advanced_agents)
-    add_executable(${target} ${target}.c)
-    target_link_libraries(${target} PRIVATE breeze::breeze breeze_ubench)
-    breeze_configure_target(${target})
-    if(BREEZE_ENABLE_LTO)
-        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    endif()
-endforeach()

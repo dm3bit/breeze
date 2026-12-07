@@ -133,6 +133,7 @@ static void test_initial_state(void)
                 break;
             case BREEZE_NODE_RANDOM_SELECTOR:
             case BREEZE_NODE_WEIGHTED_SELECTOR:
+            case BREEZE_NODE_UTILITY_SELECTOR:
             case BREEZE_NODE_REPEAT:
             case BREEZE_NODE_RETRY:
             case BREEZE_NODE_TIMEOUT:
@@ -190,6 +191,7 @@ static void test_alignment_and_inline_storage(void)
                 break;
             case BREEZE_NODE_RANDOM_SELECTOR:
             case BREEZE_NODE_WEIGHTED_SELECTOR:
+            case BREEZE_NODE_UTILITY_SELECTOR:
             case BREEZE_NODE_REPEAT:
             case BREEZE_NODE_RETRY:
             case BREEZE_NODE_TIMEOUT:

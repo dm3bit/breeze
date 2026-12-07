@@ -6,8 +6,8 @@ designed primarily for game AI.
 The project emphasizes simplicity, correctness, predictable execution,
 explicit memory ownership, and a convenient C API.
 
-> **Project status:** Early development. The public API and implementation
-> are not yet stable.
+> **Project status:** Core library and advanced selector development complete;
+> preparing for engine integration. The public API is not yet declared stable.
 
 ## Design Goals
 
@@ -23,6 +23,19 @@ explicit memory ownership, and a convenient C API.
 - Portable across Linux, Windows, and macOS.
 - Straightforward integration with game engines and ECS frameworks.
 
+## Features
+
+- Reactive and memory Sequence/Selector, cooperative Parallel ALL/ANY.
+- Random and weighted random selection; memory/reactive utility with hysteresis.
+- Action lifecycle, cancellation, decorators and application-clock behaviors.
+- Reusable subtrees, immutable definitions, copied or borrowed parameters.
+- Custom allocators, caller-owned instance storage and population batches.
+- Static/dynamic periodic scheduling, explicit sleep/wake and evaluation requests.
+- Read-only inspection, optional tracing, text and Graphviz visualization.
+
+Breeze does not own worker threads or game-world events. Applications can run
+independent instances concurrently under the documented synchronization contract.
+
 ## Project Structure
 
 ```text
@@ -32,6 +45,8 @@ breeze/
 ├── tests/         # Unit tests
 ├── benchmarks/    # Performance benchmarks
 ├── examples/      # Example applications
+├── scripts/       # Maintained benchmark runners
+├── docs/          # API guides and production records
 └── vendors/       # Development dependencies
 ```
 
@@ -67,7 +82,9 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     -DBREEZE_BUILD_TESTS=ON -DBREEZE_BUILD_EXAMPLES=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
+./build/examples/breeze_minimal
 ./build/examples/breeze_guard
+./build/examples/breeze_selector_npc
 ```
 
 ### Integration
@@ -107,8 +124,11 @@ cmake -S . -B build/benchmark-release \
 
 cmake --build build/benchmark-release --parallel
 
-./build/benchmark-release/benchmarks/bench_breeze
+./build/benchmark-release/benchmarks/bench_runtime
 ```
+
+See [the benchmark catalog](benchmarks/README.md) for maintained workloads,
+regression runners and historical reproduction.
 
 ### Sanitizer Testing
 
@@ -131,6 +151,7 @@ ctest --test-dir build/sanitizers --output-on-failure
 | `BREEZE_BUILD_BENCHMARKS` | Build benchmarks | OFF |
 | `BREEZE_BUILD_EXAMPLES` | Build examples | OFF |
 | `BREEZE_ENABLE_SANITIZERS` | Enable AddressSanitizer and UndefinedBehaviorSanitizer | OFF |
+| `BREEZE_ENABLE_TRACE` | Enable optional execution tracing | OFF |
 | `BREEZE_ENABLE_LTO` | Enable link-time optimization | OFF |
 
 ## Development Philosophy
@@ -144,8 +165,8 @@ Breeze follows a correctness-first engineering approach.
 - Favor maintainability and API usability over speculative improvements.
 - Keep the core library independent of application-specific functionality.
 
-See [PROJECT_GUIDELINES.md](PROJECT_GUIDELINES.md) for the project charter
-and engineering guidelines.
+See the [documentation index](docs/README.md) for public API guides,
+examples and production integration records.
 
 ## License
 

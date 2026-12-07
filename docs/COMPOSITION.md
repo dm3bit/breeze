@@ -5,8 +5,11 @@ one complete child of the currently open composite/decorator, or as the root
 of an empty builder. It does not consume the source or open a new frame for
 the caller to close. Ordinary builder rules and sticky errors apply.
 
-Owned action and condition parameter bytes (including standard helper
+Owned action, condition and utility parameter bytes (including standard helper
 configurations), names and application IDs are independently copied at append.
+Internal weighted-selector weights and utility callbacks are preserved. The
+weight or utility of the newly appended subtree as a child of an external
+selector is configured separately on that parent.
 Borrowed callback parameters, nested pointers in copied objects and clock
 parameters retain their original lifetime requirements. The copy is shallow,
 not a recursive copy of arbitrary application object graphs. Source definitions
@@ -15,8 +18,8 @@ Names and IDs are preserved exactly, including empty names and duplicate IDs.
 
 Finalized owned parameters now have a sparse sorted index of (node index, byte
 size) records before the max_align_t-aligned payload in the same allocation.
-No pointer-range ownership inference is used. The tree header and node records
-are unchanged in size; borrowed-only trees allocate no ownership block.
+No pointer-range ownership inference is used. Borrowed-only action/condition trees allocate no packed ownership block.
+Utility parameter copies are owned through the utility metadata table.
 The existing owned_parameters_size accounting includes the index and padding.
 Composition walks ownership and metadata records in preorder using monotonic
 cursors, so traversal is linear in nodes and records, plus bytes copied.

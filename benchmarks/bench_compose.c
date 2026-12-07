@@ -35,12 +35,8 @@ static breeze_tree_t* destination(unsigned kind, bool composed, size_t copies)
     breeze_builder_t* b = breeze_builder_create(); require(b != NULL);
     require(breeze_builder_parallel(b, BREEZE_PARALLEL_ALL));
     for (size_t i = 0; i < copies; ++i) {
-#ifdef BT106_COMPOSITION
         if (composed) require(breeze_builder_append_tree(b, sources[kind]));
         else
-#else
-        require(!composed);
-#endif
         branch(b, kind);
     }
     require(breeze_builder_end(b)); return finish(b);
@@ -59,13 +55,11 @@ UBENCH(compose, source_named) { measure_source(2u); }
 UBENCH(compose, direct_borrowed) { measure(0u, false, COPIES); }
 UBENCH(compose, direct_owned) { measure(1u, false, COPIES); }
 UBENCH(compose, direct_named) { measure(2u, false, COPIES); }
-#ifdef BT106_COMPOSITION
 UBENCH(compose, append_borrowed) { measure(0u, true, COPIES); }
 UBENCH(compose, append_owned) { measure(1u, true, COPIES); }
 UBENCH(compose, append_named) { measure(2u, true, COPIES); }
 UBENCH(compose, append_owned_1) { measure(1u, true, 1u); }
 UBENCH(compose, append_owned_64) { measure(1u, true, 64u); }
-#endif
 static void archetype_set(bool composed, breeze_tree_t* const parts[5])
 {
     const unsigned masks[] = {31u, 18u, 29u};
@@ -77,14 +71,12 @@ UBENCH(compose, library) {
 UBENCH(compose, archetypes_direct) {
     for (size_t i = 0; i < BATCH; ++i) archetype_set(false, NULL);
 }
-#ifdef BT106_COMPOSITION
 UBENCH(compose, archetypes_reuse) {
     for (size_t i = 0; i < BATCH; ++i) archetype_set(true, library);
 }
 UBENCH(compose, archetypes_full) {
     for (size_t i = 0; i < BATCH; ++i) { breeze_tree_t* parts[5]; create_library(parts); archetype_set(true, parts); destroy_library(parts); }
 }
-#endif
 UBENCH_STATE();
 int main(int argc, const char* const argv[])
 {
@@ -94,7 +86,6 @@ int main(int argc, const char* const argv[])
         breeze_tree_t* direct = destination(k, false, COPIES);
         require(direct->node_count == 1u + COPIES * (WIDTH + 1u));
         print_layout(labels[k], direct);
-#ifdef BT106_COMPOSITION
         breeze_tree_t* composed = destination(k, true, COPIES);
         require(composed->node_count == direct->node_count &&
             composed->instance_memory_size == direct->instance_memory_size &&
@@ -109,7 +100,6 @@ int main(int argc, const char* const argv[])
         require(inst != NULL && !breeze_tick(inst, &status) && status == BREEZE_SUCCESS);
         breeze_instance_destroy(inst);
         breeze_tree_destroy(composed);
-#endif
         breeze_tree_destroy(direct);
     }
     create_library(library);

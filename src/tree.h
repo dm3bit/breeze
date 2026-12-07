@@ -148,12 +148,6 @@ struct breeze_tree {
 };
 
 breeze_error_t breeze_tree_validate(const breeze_node_t* nodes, size_t node_count);
-breeze_error_t breeze_tree_create(
-    const breeze_node_t* nodes,
-    size_t node_count,
-    breeze_tree_t** result
-);
-
 breeze_error_t breeze_tree_create_with_allocator(
     const breeze_node_t* nodes,
     size_t node_count,

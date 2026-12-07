@@ -12,8 +12,9 @@ Invalid arguments return `BREEZE_ERROR_INVALID_ARGUMENT`; the output is
 unchanged on errors. The public inspection enum is mapped explicitly from
 private node types. Only read the configuration union member corresponding to
 the returned kind: action state size/alignment, composite or parallel policy,
-count for finite repetition/tick limits, or duration for time limits. Other
-kinds have no configuration exposed. `has_state` describes local interpreter
+count for finite repetition/tick limits, or duration for time limits. Random and weighted selectors report memory policy; utility selectors report
+their configured composite policy. Utility scores and switching thresholds are
+not exposed by this interface. Other kinds have no configuration exposed. `has_state` describes local interpreter
 storage, not whether the node is currently running. Action state size describes
 application payload only, not activation flags or alignment padding.
 
@@ -60,6 +61,11 @@ is described below. This API exposes neither callbacks nor parameter
 objects, mutable state pointers, current action activation, last statuses or
 historical execution information. These are separate observability concerns.
 
+`breeze_tree_inspect_child_weight(tree, index, ordinal, &weight)` queries an
+immutable weight of a direct child of a weighted selector (O(ordinal + 1)).
+It returns INVALID_ARGUMENT on invalid inputs and leaves output unchanged on
+error. Inspection never evaluates utility scores or RNG callbacks.
+
 ## Optional node metadata (BT9.2)
 
 Call `breeze_builder_set_node_name(builder, "Patrol")` and/or
@@ -101,7 +107,7 @@ means no local interpreter state, not that they are inactive or unsuccessful.
 |---|---|
 | NONE | None |
 | ACTION | action_active: outstanding activation |
-| COMPOSITE | running_child: direct child's preorder index, or SIZE_MAX |
+| COMPOSITE | running_child: direct child's preorder index, or SIZE_MAX (ordinary and advanced selectors) |
 | PARALLEL | parallel_child_count: number of direct children |
 | REPETITION | completed: finite Repeat/Retry progress |
 | TIMEOUT | evaluated: consumed evaluations in outstanding activation |
@@ -138,5 +144,4 @@ these functions are not safe for concurrent inspection during mutation.
 No application action payload is exposed. Standard waiting actions can be
 inspected for their activation flag but their private timing payload is not
 interpreted. There is no general last-status or historical execution-path
-information: optional tracing will address that separately. No node, tree or
-instance layout changes, runtime hooks or additional state are introduced.
+information; use optional [tracing](TRACING.md) to capture execution events.

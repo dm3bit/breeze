@@ -1,15 +1,61 @@
 # Performance and reproducibility
 
-## Release baseline (BT7.5b)
+The current maintained benchmark catalog is [benchmarks/README.md](../benchmarks/README.md).
+Historical BT7–BT11P research is retained in the pre-cleanup checkpoint/archive,
+not the active build. Those experiments require their original source layouts,
+compiler options and recorded fingerprints; do not edit their expected hashes
+to force them to run against current production code.
 
-Record results from the selected V3 production revision with the existing runners. Run `bash scripts/run_release_baseline.sh gcc 0` and repeat for clang. This runs 24 runtime microbenchmarks, all 45 multi-agent cases (including Parallel), 72 allocation cases and 60 cancellation cases, three independent repetitions each. Linux, Python 3, CMake, compiler, taskset, and initialized vendor dependencies are required. Keep the machine idle and power configuration consistent; record compiler version, source revision and build flags. The runtime suite uses its existing historical analyzer; the other runners report their own stability classifications. Do not interpret an accepted process as a stable timing estimate. Archive the raw CSVs, metadata and logs; build folders may be excluded. Final V3 baseline measurements are pending.
+## Recommended regression workflow
 
-## Prior evidence (not a final release baseline)
+1. Keep a frozen accepted baseline checkout separate from the candidate.
+2. Run production CTest, including examples, before measuring performance.
+3. Use `scripts/run_bt11i2.py` for focused ordinary-tree comparison. It builds
+   both variants with the same compiler and flags, checks frozen benchmark
+   inputs and exact semantic digests, and reports layouts and raw frame times.
+4. Use `scripts/run_bt11i7.py` or `scripts/run_bt12_6.py` when a change concerns
+   population execution, scheduling or advanced selectors. Their verification
+   modes are deliberately small; full runs measure latency separately.
+5. Keep raw CSVs, metadata, logs and source hashes with the accepted revision.
+   Record power settings, affinity, compiler and build flags. Avoid timing
+   concurrent workloads. Short runs and noisy tails are not strong statistical
+   evidence; do not discard inconvenient measurements silently.
 
-The BT7.4d.3 four-variant comparison on the development machine measured the following median times for a running stateless-heavy subtree with 4,096 leaves: GCC V0 3,246.69 ns, V3 7.09 ns; Clang V0 3,065.16 ns, V3 10.27 ns. These correspond to approximate ratios of medians of 458x and 298x. Most comparisons were noisy (553 of 600); these are descriptive estimates, not statistically stable speedup claims. The independent-agent population workloads are synthetic and exclude expensive game-specific callbacks.
+## Accepted BT12 evidence (development machine)
 
-The earlier BT7.4c wide sequence (1,026 nodes) needed five bytes of execution state; indexed initialization and destruction were roughly two orders of magnitude faster than full-node traversal in noisy measurements. The index adds no instance storage. Mixed trees allocate a shared index of stateful nodes; fully stateful and stateless definitions use implicit representations.
+The final BT12 comparison against BT11I.7 (100,000 GuardAI agents, GCC 13.3.0,
+Release, one CPU, 30 warmup and 60 measured frames, three repetitions) retained
+identical semantic digests and instance strides of 32/56/216/304 bytes for
+condition, wait, GuardAI and aligned Parallel fixtures. Median per-run mean
+latency in microseconds was 4803.30 vs 4822.18 (full), and 1774.70 vs 1768.33
+(mixed). These measurements indicate no material cumulative ordinary-tree
+regression on that machine, not a guarantee of equal performance everywhere.
 
-Known trade-off: BT7.4d.3 GCC Parallel running (64) had a +20.21% paired time estimate, running (8) +12.78%, and activate/abort (64) +15.85%; all were noisy. Mixed guard population throughput remained within about 5% of V0 in that experiment. The dedicated Parallel population benchmark must be included in release baseline measurements. Do not claim the trade-off has disappeared without evidence.
+The combined advanced NPC workload on the same machine used 100,000 resident
+agents, four participants, 30 warmup and 120 measured frames, three repetitions.
+Median elapsed means in microseconds:
 
-Report times per operation, population size, traversal order, compiler and stability status. Allocation RSS is allocator/OS-dependent and not a live-allocation counter. No cross-platform performance guarantee is implied.
+| Workload | Serial | Parallel |
+|---|---:|---:|
+| Full | 6985.48 | 2592.68 |
+| Mixed periodic | 3156.38 | 918.34 |
+| 50% sleeping | 1038.43 | 318.24 |
+| 90% sleeping | 196.66 | 76.71 |
+
+At 60 FPS, 2% of a frame is about 333 us. The 50%-sleeping case meets this
+mean target only in parallel and has deadline misses; the 90%-sleeping case
+met it throughout the measured frames. All-active and mixed-period workloads
+do not meet that budget. The measured application uses synthetic callbacks,
+not real perception, navigation, animation or rendering. Process CPU time and
+wall time are distinct; parallel execution can consume more total CPU.
+
+The advanced NPC tree uses a 304-byte instance stride and a 308-byte context
+including diagnostics. The ordinary GuardAI instance remains 216 bytes. These
+are workload- and ABI-specific measurements, not public layout contracts.
+Allocator-requested storage excludes allocator overhead and thread stacks;
+RSS is allocator/OS dependent. No cross-platform latency, memory or race-freedom
+guarantee is implied.
+
+The complete acceptance archive should be retained alongside its original
+revision. The milestone-specific notes in this directory record earlier local
+experiments, whose pending acceptance wording reflects their original dates.

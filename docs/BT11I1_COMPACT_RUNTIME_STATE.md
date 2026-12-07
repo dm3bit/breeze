@@ -43,7 +43,7 @@ Use a clean separate checkout of the accepted pre-integration baseline (e.g. `gi
 cmake -S . -B build/bt11i1 -DCMAKE_BUILD_TYPE=Release -DBREEZE_BUILD_TESTS=ON
 cmake --build build/bt11i1 -j
 ctest --test-dir build/bt11i1 --output-on-failure
-python3 scripts/run_bt11i1.py --baseline ../breeze-bt11p-base --cc gcc --cpu 0
+python3 scripts/run_bt11i2.py --baseline ../breeze-bt11p-base --cc gcc --cpu 0
 ```
 
 The runner builds baseline and candidate from separate sources using the same settings, verifies unchanged benchmark inputs, records source hashes, reports layout/raw/sample/summary CSV, compares semantic digests and runs only 12 timing cases by default. It reuses `bench_population_5_2.c` directly. The caller must select the intended clean baseline; the runner records fingerprints rather than guessing a baseline commit. Historical fixed-offset executors and fingerprinted BT11P scripts must still be run against their original baseline checkout, not the new production layout. Do not update historical fingerprints to make old comparisons pass.

@@ -4,6 +4,15 @@
 #include "unity.h"
 #include "tree.h"
 
+/* Exercise the actual private constructor used by the production builder. */
+static breeze_error_t create_tree(
+    const breeze_node_t* nodes, size_t count, breeze_tree_t** result
+)
+{
+    const breeze_allocator_t allocator = breeze_allocator_default();
+    return breeze_tree_create_with_allocator(nodes, count, &allocator, result);
+}
+
 static bool condition_true(void* context, const void* parameters)
 {
     (void)context;
@@ -389,7 +398,7 @@ static void test_tree_creation(void)
     breeze_node_t nodes[] = { make_sequence(2), make_action(2) };
     breeze_tree_t* tree = NULL;
 
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_create(nodes, 2, &tree));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, create_tree(nodes, 2, &tree));
     TEST_ASSERT_NOT_NULL(tree);
 
     TEST_ASSERT_TRUE(breeze_tree_get_node_count(tree) == 2);
@@ -402,7 +411,7 @@ static void test_tree_owns_node_copy(void)
     breeze_node_t nodes[] = { make_sequence(2), make_action(2) };
     breeze_tree_t* tree = NULL;
 
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_create(nodes, 2, &tree));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, create_tree(nodes, 2, &tree));
     TEST_ASSERT_NOT_NULL(tree);
 
     TEST_ASSERT_TRUE(nodes != tree->nodes);
@@ -417,7 +426,7 @@ static void test_tree_assigns_state_offsets(void)
     breeze_node_t nodes[] = { make_sequence(2), make_action(2) };
     breeze_tree_t* tree = NULL;
 
-    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_tree_create(nodes, 2, &tree));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, create_tree(nodes, 2, &tree));
     TEST_ASSERT_NOT_NULL(tree);
 
     TEST_ASSERT_TRUE(tree->nodes[0].state_offset == 0);
@@ -433,7 +442,7 @@ static void test_invalid_tree_creation(void)
     const breeze_node_t node = make_sequence(1);
     breeze_tree_t* tree = NULL;
     TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_STRUCTURE,
-                          breeze_tree_create(&node, 1, &tree));
+                          create_tree(&node, 1, &tree));
     TEST_ASSERT_NULL(tree);
 }
 
@@ -441,7 +450,7 @@ static void test_creation_with_null_result(void)
 {
     const breeze_node_t node = make_action(1);
     TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_INVALID_ARGUMENT,
-                          breeze_tree_create(&node, 1, NULL));
+                          create_tree(&node, 1, NULL));
 }
 
 static void test_destroy_null_tree(void)

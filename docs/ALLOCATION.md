@@ -3,7 +3,7 @@
 `breeze_allocator.h` defines a C17 allocator descriptor. BT11.1 introduced
 its contract, default adapter and descriptor validation. BT11.2 routes all
 builder and finalized-tree allocations through independently selected
-allocators. Instance allocation still uses the standard C allocator.
+allocators. Instances also support custom allocation and caller-owned storage.
 
 ```c
 breeze_allocator_t allocator = breeze_allocator_default();
@@ -82,7 +82,7 @@ on failure.
 | Finalized tree header and immutable node array | Definition |
 | Sparse stateful-node index | Definition |
 | Packed owned parameters and metadata | Definition |
-| Execution instance | Standard C allocator (until BT11.3) |
+| Execution instance | Default, independently selected custom allocator, or caller-owned storage |
 
 Initial vector storage uses allocate; subsequent growth uses reallocate
 with the old and new requested capacities in bytes. A failed resize leaves
@@ -105,15 +105,11 @@ lifetime requirements, even if their targets reside in another arena.
 
 ### Storage and runtime trade-offs
 
-One descriptor is stored at the end of the private builder and tree
-structures, including for default allocation. On the tested x86-64 platform
-this adds 32 bytes per builder and per shared tree (tree header 72 -> 104
-bytes), but leaves all earlier tree field offsets, the 72-byte node record,
-the 32-byte tracing-disabled instance header and instance state unchanged.
-No allocator descriptor is stored in an instance yet. Allocation callbacks
-are not invoked by ordinary ticking. Construction and destruction now use
-callback dispatch even for the default adapter; its performance will be
-measured during BT11 acceptance rather than assumed equivalent.
+Builder and tree allocator descriptors are stored in their private headers.
+Exact internal layout is not an API guarantee; optional metadata and build
+configuration affect these sizes. Allocation callbacks are used during
+construction and destruction, not ordinary ticking. The instance ownership
+modes are described below.
 
 ### Verification
 
@@ -127,19 +123,6 @@ are independently failed. The selected fixture exercises both direct cleanup
 and reset/reuse, but not every possible allocation sequence. No Linux linker
 wrapping is needed for these tests; the earlier default-allocator OOM suite
 is retained. All domains finish with zero live tracked allocations.
-
-## Earlier integration plan (BT11.2)
-
-BT11.3: custom instance allocation. Preserve the existing default 32-byte
-header and requested allocation sizes on the tested x86-64 layout if possible.
-Investigate optional allocation metadata or explicit caller-owned storage;
-do not add unconditional allocator descriptors before verifying alternatives.
-Destruction must use the originating allocator and finish outstanding
-lifecycle callbacks before releasing memory.
-
-BT11.4–6: further cross-domain failure and ownership tests, arena/pool examples,
-performance and layout acceptance. No mutable global allocator. No allocation
-callbacks during ordinary ticking. These were the integration objectives at BT11.2.
 
 ## Instance allocation (BT11.3)
 
@@ -161,8 +144,9 @@ Instances have three independent storage modes:
   such storage). A declared character array is not a portable substitute under
   C17 effective-type rules. The storage remains stable for the instance lifetime.
   Invalid initialization arguments do not write to storage. Extra bytes beyond
-  the required size are not used. For pool slots, round the stride up to the
-  queried alignment, checking arithmetic for overflow. Query sizes again if
+  the required size are not used. For pool slots, query `breeze_instance_get_storage_stride`, which checks
+  rounding overflow. Check `count <= SIZE_MAX / stride` before allocating.
+  Query sizes again if
   the tree or tracing build configuration changes.
 
 All modes use `breeze_instance_destroy`: outstanding actions are cancelled,

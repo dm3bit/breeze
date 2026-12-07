@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused production execution comparison against BT11I.1."""
+"""Compare ordinary production execution against a frozen checkout."""
 import argparse
 import csv
 import datetime
