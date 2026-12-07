@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "breeze_allocator.h"
 
 #ifdef __cplusplus
@@ -195,6 +196,11 @@ breeze_instance_t* breeze_instance_create_with_allocator(
  * tree (or size overflow for the size query). Values depend on build mode. */
 size_t breeze_instance_get_storage_size(const breeze_tree_t* tree);
 size_t breeze_instance_get_storage_alignment(const breeze_tree_t* tree);
+/* Minimum aligned distance between slots in caller-owned contiguous storage.
+ * Returns zero on invalid tree or size/rounding overflow. For N slots, check
+ * N <= SIZE_MAX / stride before allocating N * stride bytes. The base must
+ * satisfy the queried storage alignment. This does not initialize any slot. */
+size_t breeze_instance_get_storage_stride(const breeze_tree_t* tree);
 /* Initializes suitably aligned, writable storage of at least the queried size.
  * Storage must have no declared type (e.g. malloc or a malloc-backed pool),
  * must not overlap live objects, and must remain stable until destruction.
@@ -225,6 +231,112 @@ void breeze_instance_destroy(breeze_instance_t* instance);
  * Callbacks must return normally; concurrent access to one instance requires
  * external synchronization. */
 breeze_error_t breeze_tick(breeze_instance_t* instance, breeze_status_t* status);
+/* Borrowed view of caller-owned, initialized instance slots. The caller
+ * guarantees valid backing storage, correct stride/alignment, and live selected
+ * slots. Unselected slots need not be initialized. No ownership is transferred. */
+typedef struct {
+    void* base;
+    size_t stride;
+    size_t slot_count;
+} breeze_batch_storage_t;
+
+typedef struct {
+    breeze_error_t error;
+    breeze_status_t status;
+} breeze_batch_result_t;
+
+/* Allocation-free synchronous traversal. Structural argument errors leave all
+ * instances and results untouched. Otherwise every selected slot is ticked in
+ * selection order, even after an individual error. Return NONE means traversal
+ * completed; inspect each result.error. On individual error status is FAILURE
+ * (not a tree result). Results are in selection order, not slot order.
+ * Empty selections allow NULL results. Indexed duplicates are ticked repeatedly.
+ * Selection, view and results must not overlap instance storage or each other;
+ * callbacks must not mutate them or invalidate selected slots. Concurrent calls
+ * require disjoint selected instances and result regions, immutable shared tree
+ * and parameters, and synchronization of any shared callback/trace state.
+ * Join all jobs before modifying or destroying their inputs. No internal threads. */
+breeze_error_t breeze_tick_range(
+    const breeze_batch_storage_t* storage, size_t first, size_t count,
+    breeze_batch_result_t* results
+);
+breeze_error_t breeze_tick_indexed(
+    const breeze_batch_storage_t* storage, const size_t* indices, size_t count,
+    breeze_batch_result_t* results
+);
+/* Fixed-population periodic scheduler; does not own or execute instances. */
+typedef struct breeze_scheduler breeze_scheduler_t;
+typedef struct {
+    uint32_t period;
+    uint32_t phase;
+} breeze_schedule_slot_t;
+
+typedef enum {
+    BREEZE_SCHEDULE_ORDERED = 0,
+    BREEZE_SCHEDULE_DIRECT,
+} breeze_schedule_order_t;
+
+/* Assign phase = ordinal within the same period modulo period, in slot order.
+ * Reads periods only; replaces phases on success. Failure leaves slots unchanged.
+ * NULL allocator selects the default allocator (also for constructors below). */
+breeze_error_t breeze_schedule_balance(
+    breeze_schedule_slot_t* slots, size_t count, const breeze_allocator_t* allocator
+);
+/* Copies slots. Count <= UINT32_MAX, periods > 0, phase < period.
+ * Constructors leave *out unchanged on failure. Allocator context is borrowed.
+ * Static storage is sparse in the occupied (period,phase) pairs. */
+breeze_error_t breeze_scheduler_create_static(
+    const breeze_schedule_slot_t* slots, size_t count,
+    const breeze_allocator_t* allocator, breeze_scheduler_t** out
+);
+/* Dynamic storage is dense in the configured phase buckets: sum(periods)
+ * must fit uint32_t. Periods must be nonzero and unique; all slot periods
+ * must belong to this set. Copies configuration. Memory is proportional to
+ * sum(periods) * ceil(count/64), plus membership and bucket metadata. */
+breeze_error_t breeze_scheduler_create_dynamic(
+    const breeze_schedule_slot_t* slots, size_t count,
+    const uint32_t* periods, size_t period_count,
+    const breeze_allocator_t* allocator, breeze_scheduler_t** out
+);
+void breeze_scheduler_destroy(breeze_scheduler_t* scheduler);
+/* Dynamic only. Replace membership after the last collected frame; before
+ * first collection replace the initial schedule. Does not request a tick.
+ * set_period chooses the least-populated phase (lowest phase on ties), and
+ * is a no-op if the period is unchanged. After UINT64_MAX mutations fail. */
+breeze_error_t breeze_scheduler_set(
+    breeze_scheduler_t* scheduler, size_t slot, breeze_schedule_slot_t frequency
+);
+breeze_error_t breeze_scheduler_set_period(
+    breeze_scheduler_t* scheduler, size_t slot, uint32_t period
+);
+/* Optional sleep/wake for dynamic schedulers only. Enable allocates two
+ * bitmaps using the scheduler allocator, initially all slots awake and no
+ * pending requests. Idempotent before terminal frame; failure changes nothing.
+ * Empty populations need no bitmap allocation. No disable operation. */
+breeze_error_t breeze_scheduler_enable_wake(breeze_scheduler_t* scheduler);
+/* Sleep suppresses periodic eligibility, not requests or execution state.
+ * Resume does not request a tick. Current awake state applies to the entire
+ * interval since the last successful collection (or frame zero initially).
+ * Changes are serialized between collections; collect during sleep to consume
+ * elapsed intervals. No replay of already collected sleeping intervals.
+ * Requests coalesce and are consumed by the next successful collection.
+ * Both operations require wake enabled, a valid slot and nonterminal scheduler.
+ * No allocations; no callbacks; no concurrent submission. */
+breeze_error_t breeze_scheduler_set_awake(
+    breeze_scheduler_t* scheduler, size_t slot, bool awake
+);
+breeze_error_t breeze_scheduler_request(breeze_scheduler_t* scheduler, size_t slot);
+/* Strictly increasing absolute frames. First call covers [0, frame]; later
+ * calls cover (last_frame, frame]. Each due slot appears once, even after gaps.
+ * Capacity must cover the population, not just the expected due count.
+ * ORDERED emits ascending indices; DIRECT (static only) emits period, phase,
+ * then index order. No allocations. Invalid calls leave state/output unchanged.
+ * Scheduler calls must be serialized; output and written must not overlap
+ * each other or scheduler storage. Caller executes each selection at most once. */
+breeze_error_t breeze_scheduler_collect(
+    breeze_scheduler_t* scheduler, uint64_t frame, size_t* due,
+    size_t capacity, size_t* written, breeze_schedule_order_t order
+);
 /* Synchronously aborts active actions and resets execution progress and
  * cooldown history.
  * NULL is invalid; an inactive instance may be aborted repeatedly. */

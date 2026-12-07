@@ -62,7 +62,7 @@ if(BREEZE_BUILD_TESTS)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/modular_guard_cli.cmake)
 endif()
 
-foreach(example IN ITEMS arena instance_pool)
+foreach(example IN ITEMS arena instance_pool dense_population)
     add_executable(breeze_${example} ${example}.c)
     target_link_libraries(breeze_${example} PRIVATE breeze::breeze)
     breeze_configure_target(breeze_${example})

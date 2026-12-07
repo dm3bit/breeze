@@ -40,3 +40,12 @@ The application owns contexts and static parameter objects; instances are
 always destroyed before their shared tree. Action-local progress is initialized
 in enter callbacks. The example models each action kind as having its own
 resource slot so exiting patrol cannot accidentally cancel combat tracking.
+
+## Contiguous populations
+
+`breeze_dense_population` demonstrates dense caller-owned storage and sequential
+block traversal without an instance-pointer table. Query
+`breeze_instance_get_storage_stride()` once per shared tree, check multiplication
+for overflow, initialize every live slot and destroy it before freeing storage.
+`breeze_instance_pool` demonstrates dynamic slot reuse instead, using a free list
+and occupancy table. Neither example requires a new population ownership API.

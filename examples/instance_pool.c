@@ -29,17 +29,11 @@ static void pool_destroy(pool_t* pool)
 
 static bool pool_init(pool_t* pool, const breeze_tree_t* tree, size_t capacity)
 {
-    const size_t size = breeze_instance_get_storage_size(tree);
+    const size_t stride = breeze_instance_get_storage_stride(tree);
     const size_t alignment = breeze_instance_get_storage_alignment(tree);
-    if (!size || !alignment || !capacity || alignment > _Alignof(max_align_t)) {
+    if (!stride || !capacity || alignment > _Alignof(max_align_t)) {
         return false;
     }
-    const size_t remainder = size % alignment;
-    const size_t padding = remainder ? alignment - remainder : 0;
-    if (size > SIZE_MAX - padding) {
-        return false;
-    }
-    const size_t stride = size + padding;
     if (capacity > SIZE_MAX / stride || capacity > SIZE_MAX / sizeof(size_t) ||
         capacity > SIZE_MAX / sizeof(breeze_instance_t*)) {
         return false;

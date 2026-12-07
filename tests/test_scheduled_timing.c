@@ -2,7 +2,6 @@
 #include "breeze.h"
 #include "breeze_std.h"
 #include "bt11p5_4_dynamic.h"
-#include "bt11p6_wake.h"
 #include "unity.h"
 
 typedef struct {
@@ -18,7 +17,7 @@ static breeze_tree_t* tree;
 static breeze_instance_t* instance;
 static bt54_dynamic_t schedule;
 static bool scheduled;
-static bt6_wake_t wake;
+static breeze_scheduler_t* wake;
 
 void setUp(void)
 {
@@ -33,7 +32,8 @@ void setUp(void)
 void tearDown(void)
 {
     if (scheduled) bt54_destroy(&schedule);
-    bt6_destroy(&wake);
+    breeze_scheduler_destroy(wake);
+    wake = NULL;
     breeze_instance_destroy(instance);
     breeze_tree_destroy(tree);
     breeze_builder_destroy(builder);
@@ -280,7 +280,7 @@ static void wake_collect(uint64_t frame, double now, bool expected_due, breeze_s
 {
     size_t due = SIZE_MAX, written = SIZE_MAX;
     ctx.now = now;
-    TEST_ASSERT_TRUE(bt6_collect(&wake, frame, &due, 1, &written));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_collect(wake, frame, &due, 1, &written, BREEZE_SCHEDULE_ORDERED));
     TEST_ASSERT_EQUAL_UINT(expected_due ? 1u : 0u, written);
     if (expected_due) { TEST_ASSERT_EQUAL_UINT(0, due); tick_at(now, status); }
 }
@@ -288,19 +288,20 @@ static void wake_collect(uint64_t frame, double now, bool expected_due, breeze_s
 static void test_sleep_running_action(void)
 {
     action(); build();
-    const bt51_slot_t slot = {1, 0};
-    TEST_ASSERT_TRUE(bt6_init(&wake, &slot, 1));
+    const breeze_schedule_slot_t slot = {1, 0};
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_create_dynamic(&slot, 1, &slot.period, 1, NULL, &wake));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_enable_wake(wake));
     wake_collect(0, 0, true, BREEZE_RUNNING);
-    TEST_ASSERT_TRUE(bt6_set_awake(&wake, 0, false));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(wake, 0, false));
     wake_collect(10, 1, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(0, ctx.aborts);
-    TEST_ASSERT_TRUE(bt6_request(&wake, 0));
-    TEST_ASSERT_TRUE(bt6_request(&wake, 0));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(wake, 0));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(wake, 0));
     wake_collect(11, 2, true, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.enters);
     TEST_ASSERT_EQUAL_UINT(2, ctx.ticks);
     wake_collect(12, 3, false, BREEZE_RUNNING);
-    TEST_ASSERT_TRUE(bt6_set_awake(&wake, 0, true));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(wake, 0, true));
     wake_collect(13, 4, true, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.enters);
     TEST_ASSERT_EQUAL_UINT(3, ctx.ticks);
@@ -313,13 +314,14 @@ static void test_sleep_wait_time(void)
     const breeze_std_wait_time_t config = {.duration = 1.0, .clock = clock_now};
     TEST_ASSERT_TRUE(breeze_builder_wait_time(builder, &config));
     build();
-    const bt51_slot_t slot = {30, 0};
-    TEST_ASSERT_TRUE(bt6_init(&wake, &slot, 1));
+    const breeze_schedule_slot_t slot = {30, 0};
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_create_dynamic(&slot, 1, &slot.period, 1, NULL, &wake));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_enable_wake(wake));
     wake_collect(0, 0, true, BREEZE_RUNNING);
-    TEST_ASSERT_TRUE(bt6_set_awake(&wake, 0, false));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_set_awake(wake, 0, false));
     wake_collect(30, 1, false, BREEZE_RUNNING);
     TEST_ASSERT_EQUAL_UINT(1, ctx.samples);
-    TEST_ASSERT_TRUE(bt6_request(&wake, 0));
+    TEST_ASSERT_EQUAL_INT(BREEZE_ERROR_NONE, breeze_scheduler_request(wake, 0));
     wake_collect(31, 1.25, true, BREEZE_SUCCESS);
     TEST_ASSERT_EQUAL_UINT(2, ctx.samples);
     wake_collect(60, 2, false, BREEZE_RUNNING);

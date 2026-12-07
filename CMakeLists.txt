@@ -47,6 +47,8 @@ add_library(breeze STATIC
     src/builder.c
     src/instance.c
     src/runtime.c
+    src/batch.c
+    src/scheduler.c
     src/cancel.c
     src/std.c
     src/inspect.c

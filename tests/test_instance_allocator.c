@@ -213,7 +213,10 @@ static void test_pool_slots(void)
     breeze_tree_t* tree = build(sizeof(max_align_t), _Alignof(max_align_t));
     const size_t size = breeze_instance_get_storage_size(tree);
     const size_t alignment = breeze_instance_get_storage_alignment(tree);
-    const size_t stride = size + (alignment - size % alignment) % alignment;
+    const size_t stride = breeze_instance_get_storage_stride(tree);
+    TEST_ASSERT_TRUE(stride >= size);
+    TEST_ASSERT_TRUE(stride - size < alignment);
+    TEST_ASSERT_TRUE(stride % alignment == 0);
     unsigned char* pool = malloc(stride * 3);
     TEST_ASSERT_NOT_NULL(pool);
     memset(pool, 0xa5, stride * 3);
@@ -245,6 +248,21 @@ static void test_pool_slots(void)
     breeze_tree_destroy(tree);
 }
 
+static void test_stride_rounding(void)
+{
+    /* Exercise several sizes, including non-aligned storage ends. */
+    for (size_t extra = 0; extra <= _Alignof(max_align_t); ++extra) {
+        breeze_tree_t* tree = build(sizeof(max_align_t) + extra, _Alignof(max_align_t));
+        const size_t size = breeze_instance_get_storage_size(tree);
+        const size_t alignment = breeze_instance_get_storage_alignment(tree);
+        const size_t stride = breeze_instance_get_storage_stride(tree);
+        TEST_ASSERT_TRUE(size > 0);
+        TEST_ASSERT_TRUE(alignment > 0);
+        TEST_ASSERT_TRUE(stride == size + (alignment - size % alignment) % alignment);
+        breeze_tree_destroy(tree);
+    }
+}
+
 static void test_stateless_and_invalid(void)
 {
     breeze_builder_t* b = breeze_builder_create();
@@ -257,6 +275,7 @@ static void test_stateless_and_invalid(void)
     breeze_allocator_t a = allocator(&t);
     TEST_ASSERT_EQUAL_UINT(0, breeze_instance_get_storage_size(NULL));
     TEST_ASSERT_EQUAL_UINT(0, breeze_instance_get_storage_alignment(NULL));
+    TEST_ASSERT_TRUE(breeze_instance_get_storage_stride(NULL) == 0);
     TEST_ASSERT_NULL(breeze_instance_create_with_allocator(NULL, NULL, &a));
     TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, NULL));
     breeze_allocator_t invalid = a;
@@ -270,6 +289,7 @@ static void test_stateless_and_invalid(void)
     t.fail = false;
     const size_t size = breeze_instance_get_storage_size(tree);
     TEST_ASSERT_TRUE(size == sizeof(breeze_instance_t));
+    TEST_ASSERT_TRUE(breeze_instance_get_storage_stride(tree) == size);
     breeze_instance_t* instances[3] = {
         breeze_instance_create(tree, NULL),
         breeze_instance_create_with_allocator(tree, NULL, &a),
@@ -303,6 +323,7 @@ static void test_size_overflow(void)
     /* Ordinary layout fits, but adding the custom prefix overflows. */
     tree = build(SIZE_MAX - sizeof(breeze_instance_t) - sizeof(breeze_action_state_t), 1);
     TEST_ASSERT_TRUE(breeze_instance_get_storage_size(tree) == SIZE_MAX);
+    TEST_ASSERT_TRUE(breeze_instance_get_storage_stride(tree) == 0);
     TEST_ASSERT_NULL(breeze_instance_create_with_allocator(tree, NULL, &a));
     TEST_ASSERT_EQUAL_UINT(0, t.allocations);
     breeze_tree_destroy(tree);
@@ -314,6 +335,7 @@ int main(void)
     RUN_TEST(test_custom_lifecycle);
     RUN_TEST(test_external_storage);
     RUN_TEST(test_pool_slots);
+    RUN_TEST(test_stride_rounding);
     RUN_TEST(test_stateless_and_invalid);
     RUN_TEST(test_size_overflow);
     return UNITY_END();

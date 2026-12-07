@@ -116,6 +116,18 @@ size_t breeze_instance_get_storage_alignment(const breeze_tree_t* tree)
         ? alignment : _Alignof(breeze_instance_t);
 }
 
+size_t breeze_instance_get_storage_stride(const breeze_tree_t* tree)
+{
+    const size_t size = breeze_instance_get_storage_size(tree);
+    if (!size) {
+        return 0;
+    }
+    const size_t alignment = breeze_instance_get_storage_alignment(tree);
+    const size_t remainder = size % alignment;
+    const size_t padding = remainder ? alignment - remainder : 0;
+    return size > SIZE_MAX - padding ? 0 : size + padding;
+}
+
 static inline breeze_instance_t* initialize_instance(
     const breeze_tree_t* tree,
     void* context,
