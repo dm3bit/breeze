@@ -31,6 +31,8 @@ const char* breeze_error_string(breeze_error_t error)
             return "Instance is busy";
         case BREEZE_ERROR_UNSUPPORTED_FEATURE:
             return "Unsupported feature";
+        case BREEZE_ERROR_INVALID_UTILITY:
+            return "Invalid utility score";
         case BREEZE_ERROR_WRITE_FAILED:
             return "Output write failed";
         default:

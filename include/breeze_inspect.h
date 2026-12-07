@@ -28,6 +28,9 @@ typedef enum {
     BREEZE_INSPECT_REPEAT_FOREVER,
     BREEZE_INSPECT_REPEAT_UNTIL_FAILURE,
     BREEZE_INSPECT_RETRY_UNTIL_SUCCESS,
+    BREEZE_INSPECT_RANDOM_SELECTOR,
+    BREEZE_INSPECT_WEIGHTED_SELECTOR,
+    BREEZE_INSPECT_UTILITY_SELECTOR,
 } breeze_inspect_kind_t;
 
 typedef struct {
@@ -68,6 +71,12 @@ breeze_error_t breeze_tree_inspect_node(
 );
 
 /* Local interpreter state, not a historical evaluation result. */
+/* Inspect a weighted selector's direct child by ordinal. O(ordinal + 1).
+ * Output is unchanged on error. */
+breeze_error_t breeze_tree_inspect_child_weight(
+    const breeze_tree_t* tree, size_t index, size_t ordinal, double* weight
+);
+
 typedef enum {
     BREEZE_INSPECT_STATE_NONE,
     BREEZE_INSPECT_STATE_ACTION,

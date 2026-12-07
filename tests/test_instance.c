@@ -131,6 +131,8 @@ static void test_initial_state(void)
                         ((breeze_parallel_child_state_t*)state)[j]);
                 }
                 break;
+            case BREEZE_NODE_RANDOM_SELECTOR:
+            case BREEZE_NODE_WEIGHTED_SELECTOR:
             case BREEZE_NODE_REPEAT:
             case BREEZE_NODE_RETRY:
             case BREEZE_NODE_TIMEOUT:
@@ -186,6 +188,8 @@ static void test_alignment_and_inline_storage(void)
             case BREEZE_NODE_PARALLEL:
                 TEST_ASSERT_TRUE((uintptr_t)state % _Alignof(breeze_parallel_child_state_t) == 0);
                 break;
+            case BREEZE_NODE_RANDOM_SELECTOR:
+            case BREEZE_NODE_WEIGHTED_SELECTOR:
             case BREEZE_NODE_REPEAT:
             case BREEZE_NODE_RETRY:
             case BREEZE_NODE_TIMEOUT:

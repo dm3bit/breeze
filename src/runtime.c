@@ -68,6 +68,202 @@ static breeze_error_t tick_node(
     breeze_status_t* status
 );
 
+/* Reject the incomplete upper interval before reducing a uniform draw.
+ * A 64-bit limit represents 2^32 even when bound divides that range. */
+static uint32_t random_candidate(breeze_instance_t* instance,
+    const breeze_random_selector_desc_t* desc, uint32_t bound)
+{
+    if (bound == 1) {
+        return 0;
+    }
+    const uint64_t range = UINT64_C(1) << 32;
+    const uint64_t limit = range - range % bound;
+    uint32_t draw;
+    do {
+        draw = desc->random(instance->context, desc->parameters);
+    } while ((uint64_t)draw >= limit);
+    return draw % bound;
+}
+
+/* Normalize against the remaining maximum on each draw, so neither the
+ * sum nor intermediate products overflow. Even tiny positive weights remain
+ * candidates after larger weights are exhausted. */
+static uint32_t weighted_candidate(breeze_instance_t* instance,
+    const breeze_random_selector_desc_t* desc, const breeze_selection_state_t* state)
+{
+    if (state->remaining == 1) {
+        return 0;
+    }
+    const double* weights = instance->tree->weights;
+    double maximum = 0.0;
+    for (uint32_t i = 0; i < state->remaining; ++i) {
+        const double weight = weights ? weights[state->candidates[i]] : 1.0;
+        if (weight > maximum) {
+            maximum = weight;
+        }
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < state->remaining; ++i) {
+        sum += (weights ? weights[state->candidates[i]] : 1.0) / maximum;
+    }
+    const uint64_t high = desc->random(instance->context, desc->parameters) >> 5;
+    const uint64_t low = desc->random(instance->context, desc->parameters) >> 6;
+    const double fraction = (double)((high << 26) | low) / 9007199254740992.0;
+    const double target = fraction * sum;
+    double cumulative = 0.0;
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < state->remaining; ++i) {
+        const double weight = (weights ? weights[state->candidates[i]] : 1.0) / maximum;
+        if (weight > 0.0) {
+            last = i;
+            cumulative += weight;
+            if (target < cumulative) {
+                return i;
+            }
+        }
+    }
+    /* Multiplication or accumulation may round to the upper endpoint. */
+    return last;
+}
+
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_random_selector(
+    breeze_instance_t* instance, const breeze_node_t* node, breeze_status_t* status
+)
+{
+    const breeze_node_t* nodes = instance->tree->nodes;
+    breeze_selection_state_t* state = breeze_instance_state(instance, node->state_offset);
+    const bool weighted = node->type == BREEZE_NODE_WEIGHTED_SELECTOR;
+    const double* weights = instance->tree->weights;
+    if (state->running_child == BREEZE_INVALID_NODE_INDEX) {
+        uint32_t count = 0;
+        for (breeze_node_index_t child = (breeze_node_index_t)(node - nodes) + 1;
+             child < node->subtree_end; child = nodes[child].subtree_end) {
+            if (!weighted || !weights || weights[child] > 0.0) {
+                state->candidates[count++] = child;
+            }
+        }
+        state->remaining = count;
+    }
+    for (;;) {
+        if (state->running_child == BREEZE_INVALID_NODE_INDEX) {
+            if (!state->remaining) {
+                *status = BREEZE_FAILURE;
+                return BREEZE_ERROR_NONE;
+            }
+            const uint32_t pick = weighted
+                ? weighted_candidate(instance, &node->data.random_selector.desc, state)
+                : random_candidate(instance, &node->data.random_selector.desc, state->remaining);
+            state->running_child = state->candidates[pick];
+            state->candidates[pick] = state->candidates[--state->remaining];
+        }
+        const breeze_error_t error = tick_node(instance, &nodes[state->running_child], status);
+        if (error != BREEZE_ERROR_NONE || *status == BREEZE_RUNNING) {
+            return error;
+        }
+        state->running_child = BREEZE_INVALID_NODE_INDEX;
+        if (*status == BREEZE_SUCCESS) {
+            breeze_selection_clear(state);
+            return BREEZE_ERROR_NONE;
+        }
+    }
+}
+
+/* A max heap ranks higher scores first, with preorder index as the tie-break.
+ * Pop on demand: O(k) preparation, O(log k) fallback, O(k log k) exhaustion.
+ * Memory selectors retain the heap; reactive selectors rebuild it each visit. */
+static bool utility_better(breeze_utility_candidate_t a, breeze_utility_candidate_t b)
+{
+    return a.score > b.score || (a.score == b.score && a.child < b.child);
+}
+
+static void utility_sift(breeze_utility_candidate_t* entries, size_t count, size_t root)
+{
+    const breeze_utility_candidate_t value = entries[root];
+    while (root < count / 2) {
+        size_t child = root * 2 + 1;
+        if (child + 1 < count && utility_better(entries[child + 1], entries[child])) {
+            ++child;
+        }
+        if (!utility_better(entries[child], value)) {
+            break;
+        }
+        entries[root] = entries[child];
+        root = child;
+    }
+    entries[root] = value;
+}
+
+static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_utility_selector(
+    breeze_instance_t* instance, const breeze_node_t* node, breeze_status_t* status)
+{
+    const breeze_node_t* nodes = instance->tree->nodes;
+    breeze_utility_state_t* state = breeze_instance_state(instance, node->state_offset);
+    const bool reactive = node->data.utility_selector.desc.policy == BREEZE_COMPOSITE_REACTIVE;
+    if (reactive || state->running_child == BREEZE_INVALID_NODE_INDEX) {
+        const breeze_node_index_t previous = state->running_child;
+        uint32_t count = 0;
+        double current_score = 0.0;
+        double best_score = 0.0;
+        const breeze_utility_entry_t* entries = instance->tree->utilities;
+        if (!entries) {
+            return BREEZE_ERROR_INVALID_STRUCTURE;
+        }
+        for (breeze_node_index_t child = (breeze_node_index_t)(node - nodes) + 1;
+             child < node->subtree_end; child = nodes[child].subtree_end) {
+            if (!entries[child].callback) {
+                return BREEZE_ERROR_INVALID_STRUCTURE;
+            }
+            const double score = entries[child].callback(instance->context, entries[child].parameters);
+            if (!isfinite(score)) {
+                return BREEZE_ERROR_INVALID_UTILITY;
+            }
+            if (reactive && child == previous) {
+                current_score = score;
+            } else if (score > 0.0) {
+                state->candidates[count++] = (breeze_utility_candidate_t){score, child};
+                if (score > best_score) {
+                    best_score = score;
+                }
+            }
+        }
+        /* The previous child is excluded from the fallback heap whether it
+         * is retained or preempted. Never restart it during this visit.
+         * Validate all scores before making any lifecycle changes. */
+        if (reactive && previous != BREEZE_INVALID_NODE_INDEX &&
+            (current_score <= 0.0 ||
+             best_score - current_score > node->data.utility_selector.desc.switch_threshold)) {
+            breeze_runtime_abort_subtree(instance, previous);
+            state->running_child = BREEZE_INVALID_NODE_INDEX;
+        }
+        state->remaining = count;
+        for (size_t i = count / 2; i > 0; --i) {
+            utility_sift(state->candidates, count, i - 1);
+        }
+    }
+    for (;;) {
+        if (state->running_child == BREEZE_INVALID_NODE_INDEX) {
+            if (!state->remaining) {
+                *status = BREEZE_FAILURE;
+                return BREEZE_ERROR_NONE;
+            }
+            state->running_child = state->candidates[0].child;
+            if (--state->remaining) {
+                state->candidates[0] = state->candidates[state->remaining];
+                utility_sift(state->candidates, state->remaining, 0);
+            }
+        }
+        const breeze_error_t error = tick_node(instance, &nodes[state->running_child], status);
+        if (error != BREEZE_ERROR_NONE || *status == BREEZE_RUNNING) {
+            return error;
+        }
+        state->running_child = BREEZE_INVALID_NODE_INDEX;
+        if (*status == BREEZE_SUCCESS) {
+            breeze_utility_clear(state);
+            return BREEZE_ERROR_NONE;
+        }
+    }
+}
+
 static BREEZE_NOINLINE_COMPLEX breeze_error_t tick_memory_composite(
     breeze_instance_t* instance,
     const breeze_node_t* node,
@@ -484,6 +680,13 @@ static breeze_error_t tick_node(
                 node->data.composite.continue_status,
                 status
             );
+
+        case BREEZE_NODE_UTILITY_SELECTOR:
+            return tick_utility_selector(instance, node, status);
+
+        case BREEZE_NODE_WEIGHTED_SELECTOR:
+        case BREEZE_NODE_RANDOM_SELECTOR:
+            return tick_random_selector(instance, node, status);
 
         case BREEZE_NODE_PARALLEL:
             return tick_parallel(instance, node, status);

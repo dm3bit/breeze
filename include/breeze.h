@@ -55,10 +55,19 @@ typedef enum {
     BREEZE_ERROR_BUSY,
     BREEZE_ERROR_UNSUPPORTED_FEATURE,
     BREEZE_ERROR_WRITE_FAILED,
+    BREEZE_ERROR_INVALID_UTILITY,
 } breeze_error_t;
 
 /* Application-controlled simulation clock, in seconds. */
 typedef double (*breeze_clock_fn)(void* context, const void* parameters);
+/* Uniform 32-bit draws; callback and borrowed parameters must remain valid.
+ * Independent instances may invoke the callback concurrently. */
+typedef uint32_t (*breeze_random_fn)(void* context, const void* parameters);
+typedef struct {
+    breeze_random_fn random;
+    const void* parameters;
+} breeze_random_selector_desc_t;
+
 typedef bool (*breeze_condition_fn)(void* context, const void* parameters);
 typedef void (*breeze_action_enter_fn)(void* context, const void* parameters, void* state);
 typedef breeze_status_t (*breeze_action_tick_fn)(void* context, const void* parameters, void* state);
@@ -110,6 +119,47 @@ bool breeze_builder_condition_copy(
 );
 bool breeze_builder_sequence(breeze_builder_t* builder, breeze_composite_policy_t policy);
 bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_t policy);
+/* Memory selector sampling direct children without replacement per activation.
+ * RUNNING retains the chosen child. FAILURE tries remaining candidates;
+ * SUCCESS, exhaustion and cancellation discard selection progress.
+ * The RNG must provide usable uniform draws (rejection sampling may retry).
+ * No RNG call is made when only one candidate remains. */
+bool breeze_builder_random_selector(
+    breeze_builder_t* builder, const breeze_random_selector_desc_t* desc
+);
+/* Memory selector with immutable finite nonnegative relative weights.
+ * Defaults to 1.0; zero excludes a child. All zero returns FAILURE.
+ * Positive candidates are drawn without replacement, using a 53-bit random
+ * fraction (two uniform uint32_t draws) when more than one remains.
+ * Finite precision limits extremely small relative probabilities.
+ * Set weight on an already completed direct child of the currently open
+ * weighted selector, by zero-based ordinal. Failure is sticky. */
+bool breeze_builder_weighted_selector(
+    breeze_builder_t* builder, const breeze_random_selector_desc_t* desc
+);
+bool breeze_builder_set_child_weight(breeze_builder_t* builder, size_t child, double weight);
+/* Observational scores: finite positive values are eligible; nonpositive
+ * values are excluded. NaN/infinity cause INVALID_UTILITY and normal tick
+ * error recovery. Memory policy snapshots scores once per activation.
+ * Reactive policy captures scores each visit and retains an eligible running
+ * child if best_score - current_score <= switch_threshold. Otherwise it aborts
+ * that child before replacement. Failed or preempted children are not retried
+ * in the same visit. Threshold must be finite and nonnegative; MEMORY requires
+ * zero. All valid scores are captured before executing or preempting a child. */
+typedef double (*breeze_utility_fn)(void* context, const void* parameters);
+typedef struct {
+    breeze_composite_policy_t policy;
+    double switch_threshold;
+} breeze_utility_selector_desc_t;
+bool breeze_builder_utility_selector(
+    breeze_builder_t* builder, const breeze_utility_selector_desc_t* desc
+);
+/* Every completed direct child needs a callback; ordinal is zero-based.
+ * Borrowed parameters or independently owned copies, as for action_copy. */
+bool breeze_builder_set_child_utility(breeze_builder_t* builder, size_t child,
+    breeze_utility_fn utility, const void* parameters);
+bool breeze_builder_set_child_utility_copy(breeze_builder_t* builder, size_t child,
+    breeze_utility_fn utility, const void* parameters, size_t size);
 bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy);
 bool breeze_builder_inverter(breeze_builder_t* builder);
 /* Terminal status overrides; RUNNING is preserved. Each decorator has one child. */

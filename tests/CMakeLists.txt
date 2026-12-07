@@ -75,3 +75,9 @@ target_include_directories(test_scheduled_timing PRIVATE "${PROJECT_SOURCE_DIR}/
 breeze_add_test(test_batch test_batch.c)
 
 breeze_add_test(test_scheduler test_scheduler.c)
+
+breeze_add_test(test_random_selector test_random_selector.c)
+
+breeze_add_test(test_weighted_selector test_weighted_selector.c)
+
+breeze_add_test(test_utility_selector test_utility_selector.c)

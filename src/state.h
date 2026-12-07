@@ -12,6 +12,36 @@ typedef struct {
     breeze_node_index_t running_child;
 } breeze_composite_state_t;
 
+/* Candidate roots occupy the flexible array, in mutable draw order. */
+typedef struct {
+    breeze_node_index_t running_child;
+    uint32_t remaining;
+    breeze_node_index_t candidates[];
+} breeze_selection_state_t;
+
+static inline void breeze_selection_clear(breeze_selection_state_t* state)
+{
+    state->running_child = BREEZE_INVALID_NODE_INDEX;
+    state->remaining = 0;
+}
+
+typedef struct {
+    double score;
+    breeze_node_index_t child;
+} breeze_utility_candidate_t;
+
+typedef struct {
+    breeze_node_index_t running_child;
+    uint32_t remaining;
+    breeze_utility_candidate_t candidates[];
+} breeze_utility_state_t;
+
+static inline void breeze_utility_clear(breeze_utility_state_t* state)
+{
+    state->running_child = BREEZE_INVALID_NODE_INDEX;
+    state->remaining = 0;
+}
+
 typedef struct {
     size_t completed;
 } breeze_repetition_state_t;

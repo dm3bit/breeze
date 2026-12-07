@@ -80,6 +80,25 @@ static breeze_error_t validate_node(
             }
             return BREEZE_ERROR_NONE;
 
+        case BREEZE_NODE_UTILITY_SELECTOR:
+            if (!has_children) {
+                return BREEZE_ERROR_INVALID_STRUCTURE;
+            }
+            return is_valid_composite_policy(node->data.utility_selector.desc.policy) &&
+                isfinite(node->data.utility_selector.desc.switch_threshold) &&
+                node->data.utility_selector.desc.switch_threshold >= 0.0 &&
+                (node->data.utility_selector.desc.policy == BREEZE_COMPOSITE_REACTIVE ||
+                 node->data.utility_selector.desc.switch_threshold == 0.0)
+                ? BREEZE_ERROR_NONE : BREEZE_ERROR_INVALID_ARGUMENT;
+
+        case BREEZE_NODE_WEIGHTED_SELECTOR:
+        case BREEZE_NODE_RANDOM_SELECTOR:
+            if (!has_children) {
+                return BREEZE_ERROR_INVALID_STRUCTURE;
+            }
+            return node->data.random_selector.desc.random ? BREEZE_ERROR_NONE :
+                BREEZE_ERROR_INVALID_ARGUMENT;
+
         case BREEZE_NODE_PARALLEL:
             if (!has_children) {
                 return BREEZE_ERROR_INVALID_STRUCTURE;
@@ -288,6 +307,47 @@ static breeze_error_t calculate_state_layout_order(breeze_tree_t* tree, bool pac
                     }
                     break;
 
+                case BREEZE_NODE_UTILITY_SELECTOR: {
+                    size_t count = 0;
+                    for (size_t child = i + 1; child < node->subtree_end;
+                         child = tree->nodes[child].subtree_end) {
+                        ++count;
+                    }
+                    node->data.utility_selector.child_count = (uint32_t)count;
+                    if (count > (SIZE_MAX - sizeof(breeze_utility_state_t)) /
+                            sizeof(breeze_utility_candidate_t)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    const size_t size = sizeof(breeze_utility_state_t) +
+                        count * sizeof(breeze_utility_candidate_t);
+                    if (!reserve_state_class(pass, &cursor, &alignment, size,
+                            _Alignof(breeze_utility_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+                }
+
+                case BREEZE_NODE_WEIGHTED_SELECTOR:
+                case BREEZE_NODE_RANDOM_SELECTOR: {
+                    size_t count = 0;
+                    for (size_t child = i + 1; child < node->subtree_end;
+                         child = tree->nodes[child].subtree_end) {
+                        ++count;
+                    }
+                    node->data.random_selector.child_count = (uint32_t)count;
+                    if ((size_t)count > (SIZE_MAX - sizeof(breeze_selection_state_t)) /
+                            sizeof(breeze_node_index_t)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    const size_t size = sizeof(breeze_selection_state_t) +
+                        (size_t)count * sizeof(breeze_node_index_t);
+                    if (!reserve_state_class(pass, &cursor, &alignment, size,
+                            _Alignof(breeze_selection_state_t), &node->state_offset)) {
+                        return BREEZE_ERROR_OVERFLOW;
+                    }
+                    break;
+                }
+
                 case BREEZE_NODE_PARALLEL: {
                     uint32_t count = 0;
                     for (size_t child = i + 1; child < node->subtree_end;
@@ -471,6 +531,8 @@ breeze_error_t breeze_tree_create_with_allocator(
     tree->owned_parameters = NULL;
     tree->owned_parameters_size = 0;
     tree->metadata = NULL;
+    tree->weights = NULL;
+    tree->utilities = NULL;
 
     const breeze_error_t layout_error = calculate_state_layout(tree);
     if (layout_error != BREEZE_ERROR_NONE) {
@@ -497,6 +559,17 @@ void breeze_tree_destroy(breeze_tree_t* tree)
     if (tree->metadata) {
         breeze_deallocate(&allocator, tree->metadata, tree->metadata->size);
     }
+    if (tree->utilities) {
+        for (size_t i = 0; i < tree->node_count; ++i) {
+            const breeze_utility_entry_t* entry = &tree->utilities[i];
+            if (entry->owned_size) {
+                breeze_deallocate(&allocator, (void*)entry->parameters, entry->owned_size);
+            }
+        }
+        breeze_deallocate(&allocator, tree->utilities,
+            tree->node_count * sizeof(*tree->utilities));
+    }
+    breeze_deallocate(&allocator, tree->weights, tree->node_count * sizeof(double));
     breeze_deallocate(&allocator, tree->owned_parameters, tree->owned_parameters_size);
     breeze_deallocate(&allocator, tree->stateful_nodes,
         tree->stateful_node_count * sizeof(*tree->stateful_nodes));

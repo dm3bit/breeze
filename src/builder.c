@@ -30,6 +30,10 @@ struct breeze_builder {
     breeze_node_t* nodes;
     size_t count;
     size_t capacity;
+    double* weights;
+    size_t weight_capacity;
+    breeze_utility_entry_t* utilities;
+    size_t utility_capacity;
     builder_frame_t frames[BREEZE_MAX_TREE_DEPTH];
     size_t depth;
     breeze_error_t error;
@@ -328,14 +332,30 @@ static breeze_error_t copy_metadata_to_tree(const breeze_builder_t* builder, bre
     return BREEZE_ERROR_NONE;
 }
 
+static void clear_utilities(breeze_builder_t* builder)
+{
+    for (size_t i = 0; i < builder->utility_capacity; ++i) {
+        const breeze_utility_entry_t* entry = &builder->utilities[i];
+        if (entry->owned_size) {
+            breeze_deallocate(&builder->allocator, (void*)entry->parameters, entry->owned_size);
+        }
+    }
+    breeze_deallocate(&builder->allocator, builder->utilities,
+        builder->utility_capacity * sizeof(*builder->utilities));
+    builder->utilities = NULL;
+    builder->utility_capacity = 0;
+}
+
 void breeze_builder_destroy(breeze_builder_t* builder)
 {
     if (builder) {
         clear_owned(builder);
         clear_metadata(builder);
+        clear_utilities(builder);
         const breeze_allocator_t allocator = builder->allocator;
         breeze_deallocate(&allocator, builder->metadata,
             builder->metadata_capacity * sizeof(*builder->metadata));
+        breeze_deallocate(&allocator, builder->weights, builder->weight_capacity * sizeof(double));
         breeze_deallocate(&allocator, builder->nodes,
             builder->capacity * sizeof(*builder->nodes));
         breeze_deallocate(&allocator, builder, sizeof(*builder));
@@ -347,6 +367,11 @@ void breeze_builder_reset(breeze_builder_t* builder)
     if (builder) {
         clear_owned(builder);
         clear_metadata(builder);
+        clear_utilities(builder);
+        breeze_deallocate(&builder->allocator, builder->weights,
+            builder->weight_capacity * sizeof(double));
+        builder->weights = NULL;
+        builder->weight_capacity = 0;
         builder->count = 0;
         builder->depth = 0;
         builder->error = BREEZE_ERROR_NONE;
@@ -562,6 +587,165 @@ bool breeze_builder_selector(breeze_builder_t* builder, breeze_composite_policy_
     return composite(builder, BREEZE_NODE_SELECTOR, policy);
 }
 
+bool breeze_builder_random_selector(
+    breeze_builder_t* builder, const breeze_random_selector_desc_t* desc
+)
+{
+    if (!desc || !desc->random) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_RANDOM_SELECTOR,
+        .data.random_selector.desc = *desc,
+    }, true);
+}
+
+bool breeze_builder_weighted_selector(
+    breeze_builder_t* builder, const breeze_random_selector_desc_t* desc
+)
+{
+    if (!desc || !desc->random) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_WEIGHTED_SELECTOR,
+        .data.random_selector.desc = *desc,
+    }, true);
+}
+
+static bool set_weight(breeze_builder_t* builder, size_t index, double weight)
+{
+    if (index >= builder->weight_capacity) {
+        if (weight == 1.0) {
+            return true;
+        }
+        const size_t capacity = builder->capacity;
+        if (capacity > SIZE_MAX / sizeof(double)) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+        }
+        double* weights = breeze_resize(&builder->allocator, builder->weights,
+            builder->weight_capacity * sizeof(double), capacity * sizeof(double));
+        if (!weights) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+        }
+        for (size_t i = builder->weight_capacity; i < capacity; ++i) {
+            weights[i] = 1.0;
+        }
+        builder->weights = weights;
+        builder->weight_capacity = capacity;
+    }
+    builder->weights[index] = weight;
+    return true;
+}
+
+bool breeze_builder_set_child_weight(breeze_builder_t* builder, size_t child, double weight)
+{
+    if (!ready(builder)) {
+        return false;
+    }
+    if (!isfinite(weight) || weight < 0.0 || !builder->depth) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    const builder_frame_t* frame = &builder->frames[builder->depth - 1u];
+    if (builder->nodes[frame->index].type != BREEZE_NODE_WEIGHTED_SELECTOR ||
+        child >= frame->child_count) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    size_t index = (size_t)frame->index + 1;
+    while (child--) {
+        index = builder->nodes[index].subtree_end;
+    }
+    return set_weight(builder, index, weight);
+}
+
+bool breeze_builder_utility_selector(
+    breeze_builder_t* builder, const breeze_utility_selector_desc_t* desc
+)
+{
+    if (!desc || (desc->policy != BREEZE_COMPOSITE_MEMORY &&
+                  desc->policy != BREEZE_COMPOSITE_REACTIVE) ||
+        !isfinite(desc->switch_threshold) || desc->switch_threshold < 0.0 ||
+        (desc->policy == BREEZE_COMPOSITE_MEMORY && desc->switch_threshold != 0.0)) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return append(builder, (breeze_node_t) {
+        .type = BREEZE_NODE_UTILITY_SELECTOR,
+        .data.utility_selector.desc = *desc,
+    }, true);
+}
+
+static bool set_utility(breeze_builder_t* builder, size_t index,
+    breeze_utility_fn callback, const void* parameters, size_t size)
+{
+    if (index >= builder->utility_capacity) {
+        const size_t capacity = builder->capacity;
+        if (capacity > SIZE_MAX / sizeof(*builder->utilities)) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+        }
+        breeze_utility_entry_t* entries = breeze_resize(&builder->allocator,
+            builder->utilities, builder->utility_capacity * sizeof(*entries),
+            capacity * sizeof(*entries));
+        if (!entries) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+        }
+        for (size_t i = builder->utility_capacity; i < capacity; ++i) {
+            entries[i] = (breeze_utility_entry_t){0};
+        }
+        builder->utilities = entries;
+        builder->utility_capacity = capacity;
+    }
+    if (size) {
+        void* copy = breeze_allocate(&builder->allocator, size);
+        if (!copy) {
+            return breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+        }
+        memcpy(copy, parameters, size);
+        parameters = copy;
+    }
+    breeze_utility_entry_t* entry = &builder->utilities[index];
+    if (entry->owned_size) {
+        breeze_deallocate(&builder->allocator, (void*)entry->parameters, entry->owned_size);
+    }
+    *entry = (breeze_utility_entry_t){callback, parameters, size};
+    return true;
+}
+
+static bool set_child_utility(breeze_builder_t* builder, size_t child,
+    breeze_utility_fn utility, const void* parameters, size_t size)
+{
+    if (!ready(builder)) {
+        return false;
+    }
+    if (!utility || !builder->depth) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    const builder_frame_t* frame = &builder->frames[builder->depth - 1u];
+    if (builder->nodes[frame->index].type != BREEZE_NODE_UTILITY_SELECTOR ||
+        child >= frame->child_count) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    size_t index = (size_t)frame->index + 1;
+    while (child--) {
+        index = builder->nodes[index].subtree_end;
+    }
+    return set_utility(builder, index, utility, parameters, size);
+}
+
+bool breeze_builder_set_child_utility(breeze_builder_t* builder, size_t child,
+    breeze_utility_fn utility, const void* parameters)
+{
+    return set_child_utility(builder, child, utility, parameters, 0);
+}
+
+bool breeze_builder_set_child_utility_copy(breeze_builder_t* builder, size_t child,
+    breeze_utility_fn utility, const void* parameters, size_t size)
+{
+    if (!parameters || !size) {
+        return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_ARGUMENT);
+    }
+    return set_child_utility(builder, child, utility, parameters, size);
+}
+
 bool breeze_builder_parallel(breeze_builder_t* builder, breeze_parallel_policy_t policy)
 {
     if (policy != BREEZE_PARALLEL_ALL && policy != BREEZE_PARALLEL_ANY) {
@@ -693,6 +877,14 @@ bool breeze_builder_end(breeze_builder_t* builder)
         return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
     }
 
+    if (builder->nodes[frame->index].type == BREEZE_NODE_UTILITY_SELECTOR) {
+        for (size_t child = (size_t)frame->index + 1; child < builder->count;
+             child = builder->nodes[child].subtree_end) {
+            if (child >= builder->utility_capacity || !builder->utilities[child].callback) {
+                return breeze_builder_fail(builder, BREEZE_ERROR_INVALID_STRUCTURE);
+            }
+        }
+    }
     builder->nodes[frame->index].subtree_end = (breeze_node_index_t)builder->count;
     --builder->depth;
     return true;
@@ -715,6 +907,11 @@ static bool append_subtree(
         node.data.action.user_state_offset = BREEZE_INVALID_STATE_OFFSET;
     } else if (node.type == BREEZE_NODE_PARALLEL) {
         node.data.parallel.child_count = 0;
+    } else if (node.type == BREEZE_NODE_RANDOM_SELECTOR ||
+               node.type == BREEZE_NODE_WEIGHTED_SELECTOR) {
+        node.data.random_selector.child_count = 0;
+    } else if (node.type == BREEZE_NODE_UTILITY_SELECTOR) {
+        node.data.utility_selector.child_count = 0;
     }
     const breeze_owned_parameters_t* owned = tree->owned_parameters;
     if (owned && *owned_cursor < owned->count &&
@@ -741,7 +938,19 @@ static bool append_subtree(
     if (open) {
         for (breeze_node_index_t child = index + 1u; child < end;
              child = tree->nodes[child].subtree_end) {
+            const size_t destination = builder->count;
             if (!append_subtree(builder, tree, child, owned_cursor, metadata_cursor)) {
+                return false;
+            }
+            if (node.type == BREEZE_NODE_UTILITY_SELECTOR) {
+                const breeze_utility_entry_t* entry = &tree->utilities[child];
+                if (!set_utility(builder, destination, entry->callback,
+                        entry->parameters, entry->owned_size)) {
+                    return false;
+                }
+            }
+            if (node.type == BREEZE_NODE_WEIGHTED_SELECTOR && tree->weights &&
+                !set_weight(builder, destination, tree->weights[child])) {
                 return false;
             }
         }
@@ -812,5 +1021,52 @@ breeze_tree_t* breeze_builder_build_with_allocator(
         return NULL;
     }
 
+    if (builder->utilities) {
+        if (tree->node_count > SIZE_MAX / sizeof(*tree->utilities)) {
+            breeze_tree_destroy(tree);
+            breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+            return NULL;
+        }
+        tree->utilities = breeze_allocate(&tree->allocator,
+            tree->node_count * sizeof(*tree->utilities));
+        if (!tree->utilities) {
+            breeze_tree_destroy(tree);
+            breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        for (size_t i = 0; i < tree->node_count; ++i) {
+            tree->utilities[i] = (breeze_utility_entry_t){0};
+        }
+        for (size_t i = 0; i < tree->node_count && i < builder->utility_capacity; ++i) {
+            breeze_utility_entry_t entry = builder->utilities[i];
+            if (entry.owned_size) {
+                void* copy = breeze_allocate(&tree->allocator, entry.owned_size);
+                if (!copy) {
+                    breeze_tree_destroy(tree);
+                    breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+                    return NULL;
+                }
+                memcpy(copy, entry.parameters, entry.owned_size);
+                entry.parameters = copy;
+            }
+            tree->utilities[i] = entry;
+        }
+    }
+    if (builder->weights) {
+        if (tree->node_count > SIZE_MAX / sizeof(double)) {
+            breeze_tree_destroy(tree);
+            breeze_builder_fail(builder, BREEZE_ERROR_OVERFLOW);
+            return NULL;
+        }
+        tree->weights = breeze_allocate(&tree->allocator, tree->node_count * sizeof(double));
+        if (!tree->weights) {
+            breeze_tree_destroy(tree);
+            breeze_builder_fail(builder, BREEZE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        for (size_t i = 0; i < tree->node_count; ++i) {
+            tree->weights[i] = i < builder->weight_capacity ? builder->weights[i] : 1.0;
+        }
+    }
     return tree;
 }

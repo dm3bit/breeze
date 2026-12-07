@@ -21,6 +21,15 @@ static inline void abort_node(
                 BREEZE_INVALID_NODE_INDEX;
             break;
 
+        case BREEZE_NODE_UTILITY_SELECTOR:
+            breeze_utility_clear(state);
+            break;
+
+        case BREEZE_NODE_WEIGHTED_SELECTOR:
+        case BREEZE_NODE_RANDOM_SELECTOR:
+            breeze_selection_clear(state);
+            break;
+
         case BREEZE_NODE_PARALLEL: {
             breeze_parallel_child_state_t* children = state;
 

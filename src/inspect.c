@@ -35,6 +35,16 @@ breeze_error_t breeze_tree_inspect_node(
             result.kind = BREEZE_INSPECT_SELECTOR;
             result.config.composite_policy = node->data.composite.policy;
             break;
+        case BREEZE_NODE_UTILITY_SELECTOR:
+            result.kind = BREEZE_INSPECT_UTILITY_SELECTOR;
+            result.config.composite_policy = node->data.utility_selector.desc.policy;
+            break;
+        case BREEZE_NODE_WEIGHTED_SELECTOR:
+        case BREEZE_NODE_RANDOM_SELECTOR:
+            result.kind = node->type == BREEZE_NODE_WEIGHTED_SELECTOR
+                ? BREEZE_INSPECT_WEIGHTED_SELECTOR : BREEZE_INSPECT_RANDOM_SELECTOR;
+            result.config.composite_policy = BREEZE_COMPOSITE_MEMORY;
+            break;
         case BREEZE_NODE_PARALLEL:
             result.kind = BREEZE_INSPECT_PARALLEL;
             result.config.parallel_policy = node->data.parallel.policy;
@@ -135,6 +145,19 @@ breeze_error_t breeze_instance_inspect_node(
             result.state.running_child = child == BREEZE_INVALID_NODE_INDEX ? SIZE_MAX : child;
             break;
         }
+        case BREEZE_NODE_UTILITY_SELECTOR: {
+            result.kind = BREEZE_INSPECT_STATE_COMPOSITE;
+            const breeze_node_index_t child = ((const breeze_utility_state_t*)state)->running_child;
+            result.state.running_child = child == BREEZE_INVALID_NODE_INDEX ? SIZE_MAX : child;
+            break;
+        }
+        case BREEZE_NODE_WEIGHTED_SELECTOR:
+        case BREEZE_NODE_RANDOM_SELECTOR: {
+            result.kind = BREEZE_INSPECT_STATE_COMPOSITE;
+            const breeze_node_index_t child = ((const breeze_selection_state_t*)state)->running_child;
+            result.state.running_child = child == BREEZE_INVALID_NODE_INDEX ? SIZE_MAX : child;
+            break;
+        }
         case BREEZE_NODE_PARALLEL:
             result.kind = BREEZE_INSPECT_STATE_PARALLEL;
             result.state.parallel_child_count = node->data.parallel.child_count;
@@ -221,5 +244,25 @@ breeze_error_t breeze_instance_inspect_parallel_child(
         default:
             return BREEZE_ERROR_INVALID_STATUS;
     }
+    return BREEZE_ERROR_NONE;
+}
+
+breeze_error_t breeze_tree_inspect_child_weight(
+    const breeze_tree_t* tree, size_t index, size_t ordinal, double* weight
+)
+{
+    if (!tree || !weight || index >= tree->node_count ||
+        tree->nodes[index].type != BREEZE_NODE_WEIGHTED_SELECTOR) {
+        return BREEZE_ERROR_INVALID_ARGUMENT;
+    }
+    const breeze_node_t* node = &tree->nodes[index];
+    if (ordinal >= node->data.random_selector.child_count) {
+        return BREEZE_ERROR_INVALID_ARGUMENT;
+    }
+    size_t child = index + 1;
+    while (ordinal--) {
+        child = tree->nodes[child].subtree_end;
+    }
+    *weight = tree->weights ? tree->weights[child] : 1.0;
     return BREEZE_ERROR_NONE;
 }

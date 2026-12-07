@@ -49,3 +49,14 @@ block traversal without an instance-pointer table. Query
 for overflow, initialize every live slot and destroy it before freeing storage.
 `breeze_instance_pool` demonstrates dynamic slot reuse instead, using a free list
 and occupancy table. Neither example requires a new population ownership API.
+
+### Advanced selector NPC (`breeze_selector_npc`)
+
+Demonstrates priority overrides (death/stun), reactive combat utility with a
+switch threshold, weighted attack fallback, memory utility for idle goals, and
+random idle activities. `selector_npc_model.h` shares the exact tree and
+callbacks with the BT12.6 population benchmark. The example cycles scripted
+perception inputs, prints active actions and checks balanced action lifetimes
+on destruction. These inputs are synthetic; death is not permanent in this
+fixture. The RNG and diagnostics belong to each NPC, not the shared tree.
+See `docs/BT12_6_COMBINED_ACCEPTANCE.md` for the population runner.

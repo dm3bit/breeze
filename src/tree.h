@@ -29,6 +29,9 @@ typedef enum {
     BREEZE_NODE_REPEAT_FOREVER,
     BREEZE_NODE_REPEAT_UNTIL_FAILURE,
     BREEZE_NODE_RETRY_UNTIL_SUCCESS,
+    BREEZE_NODE_RANDOM_SELECTOR,
+    BREEZE_NODE_WEIGHTED_SELECTOR,
+    BREEZE_NODE_UTILITY_SELECTOR,
 } breeze_node_type_t;
 
 static inline bool breeze_node_is_decorator(breeze_node_type_t type)
@@ -70,6 +73,14 @@ typedef struct {
         breeze_condition_definition_t condition;
         breeze_composite_definition_t composite;
         breeze_parallel_definition_t parallel;
+        struct {
+            breeze_random_selector_desc_t desc;
+            uint32_t child_count;
+        } random_selector;
+        struct {
+            breeze_utility_selector_desc_t desc;
+            uint32_t child_count;
+        } utility_selector;
         size_t repetition_limit;
         size_t timeout_ticks;
         struct {
@@ -110,6 +121,12 @@ typedef struct {
     breeze_owned_parameter_info_t entries[];
 } breeze_owned_parameters_t;
 
+typedef struct {
+    breeze_utility_fn callback;
+    const void* parameters;
+    size_t owned_size;
+} breeze_utility_entry_t;
+
 struct breeze_tree {
     breeze_node_t* nodes;
     size_t node_count;
@@ -124,6 +141,9 @@ struct breeze_tree {
     /* Total allocation, including ownership records and alignment padding. */
     size_t owned_parameters_size;
     breeze_tree_metadata_t* metadata;
+    /* Optional preorder-indexed incoming weights. NULL means all 1.0. */
+    double* weights;
+    breeze_utility_entry_t* utilities;
     breeze_allocator_t allocator;
 };
 

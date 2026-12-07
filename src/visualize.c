@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "breeze_visualize.h"
+#include "tree.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -73,6 +74,11 @@ static const char* kind_name(const breeze_node_info_t* info)
         case BREEZE_INSPECT_SELECTOR:
             return info->config.composite_policy == BREEZE_COMPOSITE_MEMORY
                 ? "MemorySelector" : "ReactiveSelector";
+        case BREEZE_INSPECT_RANDOM_SELECTOR: return "RandomSelector";
+        case BREEZE_INSPECT_WEIGHTED_SELECTOR: return "WeightedRandomSelector";
+        case BREEZE_INSPECT_UTILITY_SELECTOR:
+            return info->config.composite_policy == BREEZE_COMPOSITE_MEMORY
+                ? "MemoryUtilitySelector" : "ReactiveUtilitySelector";
         case BREEZE_INSPECT_PARALLEL:
             return info->config.parallel_policy == BREEZE_PARALLEL_ALL
                 ? "Parallel ALL" : "Parallel ANY";
@@ -173,7 +179,7 @@ static const char* cached_label(breeze_inspect_child_state_t state)
 }
 
 /* Return exclusive subtree end, so a complete walk inspects each node once. */
-static size_t visit(visualizer_t* v, size_t index, size_t depth, const char* incoming)
+static size_t visit(visualizer_t* v, size_t index, size_t depth, const char* incoming, double weight)
 {
     breeze_node_info_t info;
     breeze_node_state_info_t state = {0};
@@ -194,6 +200,9 @@ static size_t visit(visualizer_t* v, size_t index, size_t depth, const char* inc
     }
     format(v, "[%zu] %s", index, kind_name(&info));
     configuration(v, &info);
+    if (weight >= 0.0) {
+        format(v, " [weight=%.17g]", weight);
+    }
     if (info.name) {
         literal(v, dot ? "\\n\\\"" : " \"");
         name(v, info.name);
@@ -239,7 +248,9 @@ static size_t visit(visualizer_t* v, size_t index, size_t depth, const char* inc
             literal(v, ";\n");
         }
         if (v->error == BREEZE_ERROR_NONE) {
-            child = visit(v, child, depth + 1, edge);
+            const double child_weight = info.kind == BREEZE_INSPECT_WEIGHTED_SELECTOR
+                ? (v->tree->weights ? v->tree->weights[child] : 1.0) : -1.0;
+            child = visit(v, child, depth + 1, edge, child_weight);
         }
     }
     return info.subtree_end;
@@ -268,7 +279,7 @@ static breeze_error_t visualize(
         literal(&v, "digraph Breeze {\n  graph [ordering=out];\n  node [shape=box];\n");
     }
     if (v.error == BREEZE_ERROR_NONE) {
-        (void)visit(&v, 0, 0, NULL);
+        (void)visit(&v, 0, 0, NULL, -1.0);
     }
     if (output_format == BREEZE_VISUALIZE_DOT) {
         literal(&v, "}\n");
