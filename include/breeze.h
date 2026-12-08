@@ -349,6 +349,13 @@ breeze_error_t breeze_scheduler_create_dynamic(
     const breeze_allocator_t* allocator, breeze_scheduler_t** out
 );
 void breeze_scheduler_destroy(breeze_scheduler_t* scheduler);
+/* Dynamic only. Read the current period and phase, regardless of awake state
+ * or collected frame (including UINT64_MAX). O(log configured periods), no
+ * allocation or mutation. Invalid arguments leave *frequency unchanged.
+ * Like other scheduler operations, calls must be serialized. */
+breeze_error_t breeze_scheduler_get(
+    const breeze_scheduler_t* scheduler, size_t slot, breeze_schedule_slot_t* frequency
+);
 /* Dynamic only. Replace membership after the last collected frame; before
  * first collection replace the initial schedule. Does not request a tick.
  * set_period chooses the least-populated phase (lowest phase on ties), and

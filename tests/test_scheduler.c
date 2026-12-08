@@ -431,6 +431,71 @@ static void test_large_period_intervals(void)
     }
 }
 
+static void assert_membership(breeze_scheduler_t* s, size_t slot, uint32_t period, uint32_t phase)
+{
+    breeze_schedule_slot_t actual = {0};
+    OK(breeze_scheduler_get(s, slot, &actual));
+    TEST_ASSERT_EQUAL_UINT(period, actual.period);
+    TEST_ASSERT_EQUAL_UINT(phase, actual.phase);
+}
+
+static void test_dynamic_membership_getter(void)
+{
+    /* Unsorted groups, both compact membership widths, first/last buckets. */
+    const uint32_t configs[][3] = {{6, 1, 249}, {6, 1, 250}};
+    for (size_t c = 0; c < 2; ++c) {
+        const uint32_t* periods = configs[c];
+        const breeze_schedule_slot_t slots[] = {{6, 0}, {1, 0}, {periods[2], periods[2] - 1}};
+        alloc_t a = {0};
+        const breeze_allocator_t allocator = {&a, allocate, resize, deallocate};
+        breeze_scheduler_t* s = NULL;
+        OK(breeze_scheduler_create_dynamic(slots, 3, periods, 3, &allocator, &s));
+        OK(breeze_scheduler_enable_wake(s));
+        const size_t calls = a.calls;
+        for (size_t i = 0; i < 3; ++i) {
+            assert_membership(s, i, slots[i].period, slots[i].phase);
+        }
+        OK(breeze_scheduler_set(s, 0, (breeze_schedule_slot_t){6, 5}));
+        OK(breeze_scheduler_set_period(s, 0, 6));
+        assert_membership(s, 0, 6, 5);
+        OK(breeze_scheduler_set_period(s, 1, 6));
+        assert_membership(s, 1, 6, 0);
+        OK(breeze_scheduler_set_awake(s, 0, false));
+        OK(breeze_scheduler_request(s, 0));
+        assert_membership(s, 0, 6, 5);
+        breeze_schedule_slot_t unchanged = {42, 17};
+        INVALID(breeze_scheduler_get(NULL, 0, &unchanged));
+        INVALID(breeze_scheduler_get(s, 3, &unchanged));
+        INVALID(breeze_scheduler_get(s, 0, NULL));
+        TEST_ASSERT_EQUAL_UINT(42, unchanged.period);
+        TEST_ASSERT_EQUAL_UINT(17, unchanged.phase);
+        size_t due[3], written;
+        OK(breeze_scheduler_collect(s, 0, due, 3, &written, BREEZE_SCHEDULE_ORDERED));
+        TEST_ASSERT_EQUAL_UINT(2, written);
+        TEST_ASSERT_EQUAL_UINT(0, due[0]);
+        TEST_ASSERT_EQUAL_UINT(1, due[1]);
+        OK(breeze_scheduler_collect(s, UINT64_MAX, due, 3, &written, BREEZE_SCHEDULE_ORDERED));
+        assert_membership(s, 0, 6, 5);
+        assert_membership(s, 1, 6, 0);
+        assert_membership(s, 2, periods[2], periods[2] - 1);
+        TEST_ASSERT_EQUAL_UINT(calls, a.calls);
+        breeze_scheduler_destroy(s);
+        TEST_ASSERT_EQUAL_UINT(0, a.live);
+    }
+    breeze_scheduler_t* s = NULL;
+    const breeze_schedule_slot_t slot = {1, 0};
+    breeze_schedule_slot_t unchanged = {42, 17};
+    OK(breeze_scheduler_create_static(&slot, 1, NULL, &s));
+    INVALID(breeze_scheduler_get(s, 0, &unchanged));
+    breeze_scheduler_destroy(s);
+    s = NULL;
+    OK(breeze_scheduler_create_dynamic(NULL, 0, NULL, 0, NULL, &s));
+    INVALID(breeze_scheduler_get(s, 0, &unchanged));
+    TEST_ASSERT_EQUAL_UINT(42, unchanged.period);
+    TEST_ASSERT_EQUAL_UINT(17, unchanged.phase);
+    breeze_scheduler_destroy(s);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -442,5 +507,6 @@ int main(void)
     RUN_TEST(test_wake_differential);
     RUN_TEST(test_wake_allocator_and_boundaries);
     RUN_TEST(test_large_period_intervals);
+    RUN_TEST(test_dynamic_membership_getter);
     return UNITY_END();
 }

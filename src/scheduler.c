@@ -410,6 +410,30 @@ breeze_error_t breeze_schedule_balance(
     return BREEZE_ERROR_NONE;
 }
 
+breeze_error_t breeze_scheduler_get(
+    const breeze_scheduler_t* s, size_t slot, breeze_schedule_slot_t* frequency
+)
+{
+    if (!s || !s->dynamic || slot >= s->count || !frequency) {
+        return BREEZE_ERROR_INVALID_ARGUMENT;
+    }
+    const uint32_t bucket = membership(s, slot);
+    /* Group offsets are strictly increasing, even for unsorted periods.
+     * Find the last group whose first bucket is <= membership. */
+    size_t lo = 0, hi = s->group_count;
+    while (hi - lo > 1) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (s->groups[mid].first_bucket <= bucket) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const schedule_group_t group = s->groups[lo];
+    *frequency = (breeze_schedule_slot_t){group.period, bucket - group.first_bucket};
+    return BREEZE_ERROR_NONE;
+}
+
 static bool can_set(const breeze_scheduler_t* s, size_t slot)
 {
     return s && s->dynamic && slot < s->count && !(s->started && s->last_frame == UINT64_MAX);

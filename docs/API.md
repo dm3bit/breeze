@@ -141,8 +141,12 @@ See [BT11I4_BATCH_EXECUTION.md](BT11I4_BATCH_EXECUTION.md).
 The optional fixed-population scheduler selects due slot indices, not actions
 or instances. Static and dynamic schedulers accept explicit positive periods
 and phases. `breeze_schedule_balance` assigns ordinal-balanced phases.
-Dynamic schedulers support frequency changes and opt-in sleep/wake. Use
-strictly increasing absolute frame indices and a due buffer sized for the
+Dynamic schedulers support frequency changes and opt-in sleep/wake.
+`breeze_scheduler_get` reads a dynamic slot's current period and phase in
+logarithmic time in the number of configured periods, without allocation or
+mutation. It also works for sleeping slots and after the terminal frame;
+invalid arguments (including static schedulers) leave the output unchanged.
+Use strictly increasing absolute frame indices and a due buffer sized for the
 whole population. Missed deadlines coalesce to at most one evaluation per slot
 per successful collection. Ordered selection returns ascending unique indices;
 static direct selection explicitly uses bucket order. See
@@ -155,7 +159,7 @@ collect during sleep, and decide whether sleeping is safe. There are no
 asynchronous timers or worker threads inside Breeze. See
 [BT11I6_EXPLICIT_WAKE.md](BT11I6_EXPLICIT_WAKE.md).
 
-All scheduler mutations and collections require external serialization. Distinct
+All scheduler calls, including membership inspection, require external serialization. Distinct
 instances may be ticked in parallel if selected instances and output regions
 are disjoint, shared tree data is immutable, and shared callbacks, allocator
 resources, RNG state and trace sinks are appropriately synchronized. Join jobs
