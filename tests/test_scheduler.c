@@ -380,6 +380,57 @@ static void test_wake_allocator_and_boundaries(void)
     TEST_ASSERT_EQUAL_UINT(0,a.live);
 }
 
+/* Sparse occupied buckets, wraparound, gaps and the terminal frame. */
+static void test_large_period_intervals(void)
+{
+    const uint32_t periods[] = {1, 100, 1000, 3000, 4093};
+    const uint64_t frames[] = {
+        0, 1, 98, 99, 100, 101, 997, 998, 1002, 1003,
+        2999, 3000, 3001, 5998, 6002, 10000,
+        UINT64_MAX - 3001, UINT64_MAX - 3000, UINT64_MAX - 1, UINT64_MAX
+    };
+    for (unsigned wake = 0; wake < 2; ++wake) {
+        breeze_schedule_slot_t slots[257];
+        bool awake[257];
+        size_t due[257], expected[257];
+        for (size_t i = 0; i < 257; ++i) {
+            uint32_t p = periods[i % 4]; /* 4093 remains unused. */
+            slots[i] = (breeze_schedule_slot_t){p, (uint32_t)((i * 137) % p)};
+            awake[i] = true;
+        }
+        breeze_scheduler_t* s = NULL;
+        OK(breeze_scheduler_create_dynamic(slots,257,periods,5,NULL,&s));
+        if (wake) OK(breeze_scheduler_enable_wake(s));
+        uint64_t last = 0;
+        for (size_t step = 0; step < sizeof frames / sizeof *frames; ++step) {
+            const uint64_t frame = frames[step];
+            const size_t requested = (step * 17) % 257;
+            const size_t changed = (step * 31) % 257;
+            const uint32_t p = periods[step % 4];
+            slots[changed] = (breeze_schedule_slot_t){p, (uint32_t)(frame % p)};
+            OK(breeze_scheduler_set(s,changed,slots[changed]));
+            if (wake) {
+                awake[requested] = !awake[requested];
+                OK(breeze_scheduler_set_awake(s,requested,awake[requested]));
+                OK(breeze_scheduler_request(s,requested));
+                OK(breeze_scheduler_request(s,requested));
+            }
+            size_t count = 0, written = SIZE_MAX;
+            for (size_t i = 0; i < 257; ++i) {
+                const breeze_schedule_slot_t slot = slots[i];
+                const bool periodic = frame >= slot.phase && (!step ||
+                    frame - (frame - slot.phase) % slot.period > last);
+                if ((awake[i] && periodic) || (wake && i == requested)) expected[count++] = i;
+            }
+            OK(breeze_scheduler_collect(s,frame,due,257,&written,BREEZE_SCHEDULE_ORDERED));
+            TEST_ASSERT_EQUAL_UINT(count,written);
+            if (count) TEST_ASSERT_EQUAL_MEMORY(expected,due,count*sizeof(*due));
+            last = frame;
+        }
+        breeze_scheduler_destroy(s);
+    }
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -390,5 +441,6 @@ int main(void)
     RUN_TEST(test_batch_integration);
     RUN_TEST(test_wake_differential);
     RUN_TEST(test_wake_allocator_and_boundaries);
+    RUN_TEST(test_large_period_intervals);
     return UNITY_END();
 }

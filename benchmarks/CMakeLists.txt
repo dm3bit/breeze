@@ -45,6 +45,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
     endforeach()
 
+    breeze_add_benchmark(bench_schedule_large_period bench_schedule_large_period.c)
+
     # Check the external worker-pool helper used by the acceptance runners.
     # This is not a Breeze production test and is run explicitly.
     find_package(Threads REQUIRED)

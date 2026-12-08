@@ -524,11 +524,23 @@ static size_t collect_dynamic(breeze_scheduler_t* s, uint64_t frame, size_t* due
     size_t k = 0, total = 0;
     for (size_t g = 0; g < s->group_count; ++g) {
         const uint32_t p = s->groups[g].period;
-        for (uint32_t q = 0; q < p; ++q) {
-            const uint32_t b = s->groups[g].first_bucket + q;
-            if (!s->populations[b] || frame < q) continue;
-            const uint64_t latest = frame - (frame - q) % p;
-            if (s->started && latest <= s->last_frame) continue;
+        /* Enumerate only phases with a deadline in the collected interval.
+         * First collection includes frame zero; subsequent calls exclude last_frame.
+         * Keep bucket order identical to the full scan, including wraparound. */
+        uint32_t lo = 0, hi = p, tail = p;
+        if (!s->started) {
+            if (frame < p - 1u) hi = (uint32_t)frame + 1u;
+        } else if (frame - s->last_frame < p) {
+            const uint32_t span = (uint32_t)(frame - s->last_frame);
+            hi = (uint32_t)(frame % p) + 1u;
+            if (span <= hi) lo = hi - span;
+            else tail = p - (span - hi);
+        }
+        for (uint32_t q = lo; q < p;) {
+            if (q == hi) q = tail;
+            if (q == p) break;
+            const uint32_t b = s->groups[g].first_bucket + q++;
+            if (!s->populations[b]) continue;
             s->active[k++] = s->bits + (size_t)b * s->words;
             total += s->populations[b];
         }
