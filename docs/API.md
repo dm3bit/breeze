@@ -146,6 +146,10 @@ Dynamic schedulers support frequency changes and opt-in sleep/wake.
 logarithmic time in the number of configured periods, without allocation or
 mutation. It also works for sleeping slots and after the terminal frame;
 invalid arguments (including static schedulers) leave the output unchanged.
+`breeze_scheduler_set_period_ex` performs the same operation as the original
+setter, reporting whether membership actually changed through a required
+boolean output. Unchanged assignments preserve phase. Errors leave the output
+and scheduler unchanged. Neither variant alters wake state or pending requests.
 Use strictly increasing absolute frame indices and a due buffer sized for the
 whole population. Missed deadlines coalesce to at most one evaluation per slot
 per successful collection. Ordered selection returns ascending unique indices;

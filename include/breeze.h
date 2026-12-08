@@ -366,6 +366,13 @@ breeze_error_t breeze_scheduler_set(
 breeze_error_t breeze_scheduler_set_period(
     breeze_scheduler_t* scheduler, size_t slot, uint32_t period
 );
+/* Same operation and phase rules as set_period. On success write true only
+ * if membership changed, false for unchanged period. Non-NULL changed is
+ * required and must not alias scheduler storage. Failure preserves membership
+ * and output. No allocations or changes to wake state or pending requests. */
+breeze_error_t breeze_scheduler_set_period_ex(
+    breeze_scheduler_t* scheduler, size_t slot, uint32_t period, bool* changed
+);
 /* Optional sleep/wake for dynamic schedulers only. Enable allocates two
  * bitmaps using the scheduler allocator, initially all slots awake and no
  * pending requests. Idempotent before terminal frame; failure changes nothing.

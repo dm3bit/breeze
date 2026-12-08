@@ -491,19 +491,38 @@ breeze_error_t breeze_scheduler_set(
     return BREEZE_ERROR_NONE;
 }
 
-breeze_error_t breeze_scheduler_set_period(breeze_scheduler_t* s, size_t slot, uint32_t period)
+static inline breeze_error_t set_period(
+    breeze_scheduler_t* s, size_t slot, uint32_t period, bool* changed
+)
 {
     if (!can_set(s, slot)) return BREEZE_ERROR_INVALID_ARGUMENT;
     const size_t g = find_group(s, period);
     if (g == s->group_count) return BREEZE_ERROR_INVALID_ARGUMENT;
     const uint32_t start = s->groups[g].first_bucket, old = membership(s, slot);
-    if (old >= start && old - start < period) return BREEZE_ERROR_NONE;
+    if (old >= start && old - start < period) {
+        if (changed) *changed = false;
+        return BREEZE_ERROR_NONE;
+    }
     uint32_t best = start;
     for (uint32_t b = start + 1; b < start + period; ++b) {
         if (s->populations[b] < s->populations[best]) best = b;
     }
     move_slot(s, slot, best);
+    if (changed) *changed = true;
     return BREEZE_ERROR_NONE;
+}
+
+breeze_error_t breeze_scheduler_set_period(breeze_scheduler_t* s, size_t slot, uint32_t period)
+{
+    return set_period(s, slot, period, NULL);
+}
+
+breeze_error_t breeze_scheduler_set_period_ex(
+    breeze_scheduler_t* s, size_t slot, uint32_t period, bool* changed
+)
+{
+    if (!changed) return BREEZE_ERROR_INVALID_ARGUMENT;
+    return set_period(s, slot, period, changed);
 }
 
 static unsigned low_bit(uint64_t x)
